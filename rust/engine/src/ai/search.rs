@@ -7,7 +7,8 @@
 
 use super::aidata::{ai_data, Weights};
 use super::converging::{converging_attacks, dominated_attack, settle_converging_trades_with};
-use super::determinize::determinize;
+use super::determinize::determinize_with_belief;
+use super::entitynet::EntityNet;
 use super::eval::{evaluate_with, EvalWeights};
 use super::exact_lethal::{search_exact_lethal, sure_lethal_options};
 use super::greedy::choose_greedy;
@@ -68,6 +69,45 @@ pub struct OwnNextSearch {
     pub mix: f64,
 }
 
+/// ターン間のマクロアクション MCTS（PUCT + 偶数プライ先読み）の設定
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MacroMctsOptions {
+    /// 1 ターンあたりの総シミュレーション回数
+    pub sims: usize,
+    /// ルートで評価対象にする異なるターン終了盤面の最大数
+    pub root_k: usize,
+    /// 先読みの巡数（1 = 2プライ[相手ターン後], 2 = 4プライ[自分次ターン+相手反撃後]）
+    pub depth: usize,
+    /// 1 巡目の相手ターンのビーム幅
+    pub opp_width: usize,
+    /// 2 巡目の自分ターンのビーム幅
+    pub next_width: usize,
+    /// 2 巡目の相手ターンのビーム幅
+    pub opp2_width: usize,
+    /// PUCT の探索定数（確率 [0, 1] スケール。例: 0.4）
+    pub c_puct: f64,
+    /// depth >= 2 のとき、1 巡目評価と 2 巡目評価の混合比（0.0 = 2巡目のみ、0.35 = 35% 1巡目）
+    pub depth1_mix: f64,
+    /// 2 巡目の自分ターンでリーサル探索を行うか
+    pub next_lethal: bool,
+}
+
+impl Default for MacroMctsOptions {
+    fn default() -> Self {
+        MacroMctsOptions {
+            sims: 32,
+            root_k: 8,
+            depth: 2,
+            opp_width: 16,
+            next_width: 16,
+            opp2_width: 8,
+            c_puct: 0.4,
+            depth1_mix: 0.35,
+            next_lethal: true,
+        }
+    }
+}
+
 /// 探索 AI の設定（search.ts の SearchOptions。exhaustive 等の実験用の項目のうち既定で使わないものは省く）
 #[derive(Clone)]
 pub struct SearchOptions {
@@ -111,6 +151,12 @@ pub struct SearchOptions {
     pub pass_lethal_search: Option<NextLethalSearch>,
     pub beam_pp: f64,
     pub extra_eval: Option<ExtraEval>,
+    /// ターン末 Top-K 再評価・相手ターン後・MCTS 葉ノード専用の評価補正（二段階評価用。None なら extra_eval を使用）
+    pub leaf_extra_eval: Option<ExtraEval>,
+    /// MCTS ルートの prior に使う Pointer Policy Head 付き EntityNet（None なら Value 由来 prior のみ）
+    pub policy_prior: Option<Arc<EntityNet>>,
+    /// policy_prior があるときの Policy 確率の混合比（0.0 = Value prior のみ、0.5 = 半々）
+    pub policy_prior_mix: f64,
     /// 相手のターンを読むビームの評価に足す項（opponentSearch.extraEval のとき。None なら extra_eval と同じ）。
     /// リノセウス用 AI は、エルフ用の打点の項を除いた学習した補正だけを渡す
     pub opp_extra_eval: Option<ExtraEval>,
@@ -122,6 +168,10 @@ pub struct SearchOptions {
     /// oppHandSamples で引き直す相手の手札を、読み直すどの終局面でも同じ並びにする（手どうしの差のぶれを減らす）
     pub opp_hand_common: bool,
     pub peek_opp_hand: bool,
+    /// 相手の手札の古さ（iid 順）と最大 PP に基づき、未プレイの高コストカードを重み付きサンプリングする
+    pub belief_opp_hand: bool,
+    /// ターン間のマクロアクション MCTS（PUCT + 偶数プライ先読み）。None なら従来の固定サンプル読み直し
+    pub mcts: Option<MacroMctsOptions>,
     pub opp_fuse: bool,
     pub danger_rescore: usize,
     /// 上位の手を読み直した点数に、ターン末の点数をこの割合で混ぜる（0 なら読み直した点数だけ。既定 0.5、2026-10-22）
@@ -170,6 +220,9 @@ impl Default for SearchOptions {
             pass_lethal_search: None,
             beam_pp: 0.0,
             extra_eval: Some(Arc::new(value_net_eval)),
+            leaf_extra_eval: None,
+            policy_prior: None,
+            policy_prior_mix: 0.5,
             opp_extra_eval: None,
             weights: None,
             // 相手のターンを読むビームの幅は 4 から 16 に（6400 試合で 51.9%、物差しは 78.0% → 79.8%。
@@ -183,6 +236,8 @@ impl Default for SearchOptions {
             opp_hand_samples: 12,
             opp_hand_common: true,
             peek_opp_hand: false,
+            belief_opp_hand: false,
+            mcts: None,
             opp_fuse: false,
             danger_rescore: 0,
             rescore_mix: 0.5,
@@ -365,13 +420,37 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// 相手のターンを読んだ後の局面（想像の局面）の点数
+    /// 相手のターンを読んだ後の局面（想像の局面）の点数（leaf_extra_eval があればそちらを使用）
     fn eval_after(&self, s: &GameState) -> f64 {
         let v = evaluate_with(s, self.p, self.env.w);
-        match &self.opts().extra_eval {
+        match self
+            .opts()
+            .leaf_extra_eval
+            .as_ref()
+            .or(self.opts().extra_eval.as_ref())
+        {
             Some(f) => v + f(s, self.p, ValuePhase::Imagined),
             None => v,
         }
+    }
+
+    /// ターン末 Top-K / MCTS 葉ノード用のターン末点数（leaf_extra_eval があれば再評価）
+    fn end_score_leaf(&self, s: &GameState) -> f64 {
+        let settled = self.settle(s);
+        let base = settled.as_ref().unwrap_or(s);
+        let resolved = resolve_turn_end(base);
+        let target = resolved.as_ref().unwrap_or(base);
+        let v = evaluate_with(target, self.p, self.env.w);
+        let extra = match self
+            .opts()
+            .leaf_extra_eval
+            .as_ref()
+            .or(self.opts().extra_eval.as_ref())
+        {
+            Some(f) => f(target, self.p, ValuePhase::End),
+            None => 0.0,
+        };
+        v + extra - self.leftover(s) - self.expiring(s)
     }
 
     /// 局面 s の手で作った評価と、評価に足す項（phase の）
@@ -735,6 +814,9 @@ pub fn plan_turn_traced(
             })
             .collect();
     }
+    if let Some(mcts_opts) = opts.mcts {
+        return plan_turn_mcts(root, p, env, rng, mcts_opts, &pl, &terminals);
+    }
     let mut ranked: Vec<usize> = best_by_first.iter().map(|(_, i)| *i).collect();
     ranked.sort_by(|&x, &y| by_value_desc(terminals[x].value, terminals[y].value));
     ranked.truncate(opts.rescore_top);
@@ -809,7 +891,13 @@ pub fn plan_turn_traced(
             if opts.opp_hand_common {
                 for &seed in &common_seeds {
                     let mut r = Rng::new(seed);
-                    let mut d = determinize(base, p, &mut r, opts.peek_opp_hand);
+                    let mut d = determinize_with_belief(
+                        base,
+                        p,
+                        &mut r,
+                        opts.peek_opp_hand,
+                        opts.belief_opp_hand,
+                    );
                     if opts.resample_draws {
                         resample_own_draws(&mut d, root, p, &mut r);
                     }
@@ -819,7 +907,13 @@ pub fn plan_turn_traced(
                 }
             } else {
                 for _ in 0..opts.opp_hand_samples {
-                    let d = determinize(base, p, rng, opts.peek_opp_hand);
+                    let d = determinize_with_belief(
+                        base,
+                        p,
+                        rng,
+                        opts.peek_opp_hand,
+                        opts.belief_opp_hand,
+                    );
                     let (v, after) = read_once(&pl, &d, rng);
                     sum += v;
                     add(after);
@@ -832,8 +926,13 @@ pub fn plan_turn_traced(
         };
         // 選ぶときの値は、読み直した点数にターン末の点数を混ぜたもの（考えの表示の内訳は読み直した点数のまま）
         let read_value = value;
+        let end_v = if opts.leaf_extra_eval.is_some() && node.state.phase != Phase::Ended {
+            pl.end_score_leaf(&node.state)
+        } else {
+            node.value
+        };
         let value = if opts.rescore_mix > 0.0 && node.state.phase != Phase::Ended {
-            (1.0 - opts.rescore_mix) * value + opts.rescore_mix * node.value
+            (1.0 - opts.rescore_mix) * value + opts.rescore_mix * end_v
         } else {
             value
         };
@@ -932,6 +1031,279 @@ pub fn plan_turn_traced(
     }
     if let Some(tr) = trace {
         tr.reads = reads;
+    }
+    result
+}
+
+/// 評価値（通常 ±150 程度、勝敗確定 ±1e6）を確率スケール [0, 1] へ写像する（PUCT の安定化用）
+/// ValueNet の学習係数 a ≈ 0.014〜0.015 に合わせて飽和を防ぐ
+#[inline]
+fn score_to_prob(v: f64) -> f64 {
+    if v >= 1e5 {
+        1.0
+    } else if v <= -1e5 {
+        0.0
+    } else {
+        1.0 / (1.0 + (-v * 0.015).exp())
+    }
+}
+
+/// ターン間のマクロアクション MCTS（PUCT + Common Random Numbers + 偶数プライ先読み）
+fn plan_turn_mcts(
+    root: &Rc<GameState>,
+    p: PlayerIndex,
+    env: &Env,
+    rng: &mut Rng,
+    mcts: MacroMctsOptions,
+    pl: &Planner,
+    terminals: &[Node],
+) -> Vec<(Action, Plan)> {
+    let opts = env.opts;
+    if terminals.is_empty() {
+        return Vec::new();
+    }
+    // ターン末スコア降順に並べ、重複盤面を除いて上位 root_k 個のマクロアクションを抽出
+    let mut order: Vec<usize> = (0..terminals.len()).collect();
+    order.sort_by(|&x, &y| by_value_desc(terminals[x].value, terminals[y].value));
+    let mut seen = TurnOrderSet::default();
+    let mut cands: Vec<usize> = Vec::new();
+    for i in order {
+        let t = &terminals[i];
+        // 即勝ちがあれば最優先で返す
+        if t.state.phase == Phase::Ended && t.state.winner == Some(p) {
+            return vec![(
+                t.first.clone(),
+                Plan {
+                    action: t.first.clone(),
+                    value: 1.0,
+                    steps: pl.steps_of(t.path),
+                    reads: Vec::new(),
+                },
+            )];
+        }
+        if seen.add(&t.state) {
+            cands.push(i);
+            if cands.len() >= mcts.root_k.max(1) {
+                break;
+            }
+        }
+    }
+    if cands.is_empty() {
+        return Vec::new();
+    }
+
+    // 各候補のターン末評価（leaf_extra_eval があれば上位 root_k 個だけ高精度モデルで再評価）
+    let cand_end_vals: Vec<f64> = cands
+        .iter()
+        .map(|&i| {
+            if opts.leaf_extra_eval.is_some() && terminals[i].state.phase != Phase::Ended {
+                pl.end_score_leaf(&terminals[i].state)
+            } else {
+                terminals[i].value
+            }
+        })
+        .collect();
+
+    // 事前確率 prior（ターン末評価値の softmax、温度 10.0）
+    let max_v = cand_end_vals
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut priors: Vec<f64> = cand_end_vals
+        .iter()
+        .map(|&v| ((v - max_v) / 10.0).clamp(-30.0, 0.0).exp())
+        .collect();
+    let p_sum: f64 = priors.iter().sum::<f64>().max(1e-12);
+    for pr in &mut priors {
+        *pr /= p_sum;
+    }
+
+    // Pointer Policy Head 付き EntityNet が設定されていれば、1 手目の行動確率を prior へ混合
+    if let Some(pnet) = &opts.policy_prior {
+        if opts.policy_prior_mix > 0.0 && pnet.has_policy() {
+            let first_actions: Vec<Action> =
+                cands.iter().map(|&i| terminals[i].first.clone()).collect();
+            if let Some(logits) = pnet.score_actions(root, p, ValuePhase::After, &first_actions) {
+                let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut pol_p: Vec<f64> = logits
+                    .iter()
+                    .map(|&l| ((l - max_l) as f64).clamp(-30.0, 0.0).exp())
+                    .collect();
+                let pol_sum: f64 = pol_p.iter().sum::<f64>().max(1e-12);
+                let mix = opts.policy_prior_mix.clamp(0.0, 1.0);
+                for (pr, pp) in priors.iter_mut().zip(pol_p.iter_mut()) {
+                    *pp /= pol_sum;
+                    *pr = (1.0 - mix) * *pr + mix * *pp;
+                }
+            }
+        }
+    }
+
+    // 各候補の事前確定局面（settle 済み）とターン末確率
+    let settled_states: Vec<Option<GameState>> = cands
+        .iter()
+        .map(|&i| pl.settle(&terminals[i].state))
+        .collect();
+    let end_probs: Vec<f64> = cand_end_vals.iter().map(|&v| score_to_prob(v)).collect();
+
+    // 1 巡目・2 巡目用の探索設定
+    let opp1_opts = SearchOptions {
+        opponent_search: Some(OpponentSearch {
+            beam_width: mcts.opp_width,
+            max_depth: 8,
+            extra_eval: opts.opponent_search.is_some_and(|o| o.extra_eval),
+        }),
+        own_next: None,
+        mcts: None,
+        ..opts.clone()
+    };
+    let opp1_env = Env {
+        opts: &opp1_opts,
+        w: env.w,
+        policy_w: env.policy_w,
+    };
+    let next_own_opts = SearchOptions {
+        beam_width: mcts.next_width,
+        max_depth: 6,
+        opponent_search: None,
+        own_next: None,
+        mcts: None,
+        next_lethal: 0.0,
+        pass_lethal: 0,
+        ..opts.clone()
+    };
+    let next_own_env = Env {
+        opts: &next_own_opts,
+        w: env.w,
+        policy_w: env.policy_w,
+    };
+    let opp2_opts = SearchOptions {
+        opponent_search: Some(OpponentSearch {
+            beam_width: mcts.opp2_width,
+            max_depth: 6,
+            extra_eval: false,
+        }),
+        own_next: None,
+        mcts: None,
+        ..opts.clone()
+    };
+    let opp2_env = Env {
+        opts: &opp2_opts,
+        w: env.w,
+        policy_w: env.policy_w,
+    };
+
+    let sims = mcts.sims.max(cands.len());
+    // Common Random Numbers: どの候補も k 回目の訪問で同じ相手手札シードを使う
+    let common_seeds: Vec<u32> = (0..sims)
+        .map(|_| rng.int(u32::MAX as usize) as u32)
+        .collect();
+
+    let mut visits = vec![0usize; cands.len()];
+    let mut sum_prob = vec![0.0f64; cands.len()];
+
+    for sim in 0..sims {
+        // 最初は全候補を 1 回ずつ訪問し、以降は PUCT で最も有望な候補を選ぶ
+        let chosen = if sim < cands.len() {
+            sim
+        } else {
+            let sqrt_n = (sim as f64).sqrt();
+            let mut best_c = 0;
+            let mut best_ucb = f64::NEG_INFINITY;
+            for c in 0..cands.len() {
+                let q = sum_prob[c] / visits[c] as f64;
+                let u = mcts.c_puct * priors[c] * sqrt_n / (1.0 + visits[c] as f64);
+                let ucb = q + u;
+                if ucb > best_ucb {
+                    best_ucb = ucb;
+                    best_c = c;
+                }
+            }
+            best_c
+        };
+
+        let visit_idx = visits[chosen];
+        let node = &terminals[cands[chosen]];
+        let prob = if node.state.phase == Phase::Ended {
+            score_to_prob(pl.eval_state(&node.state))
+        } else {
+            let base = settled_states[chosen].as_ref().unwrap_or(&node.state);
+            let mut r = Rng::new(common_seeds[visit_idx]);
+            let mut det =
+                determinize_with_belief(base, p, &mut r, opts.peek_opp_hand, opts.belief_opp_hand);
+            if opts.resample_draws {
+                resample_own_draws(&mut det, root, p, &mut r);
+            }
+            let after1 = simulate_opponent_turn_by_search(&det, p, &mut r, &opp1_env);
+            let leftover = pl.leftover(&node.state);
+            let p1 = score_to_prob(pl.eval_after(&after1) - leftover);
+
+            let sim_prob = if mcts.depth >= 2
+                && after1.phase != Phase::Ended
+                && after1.active == p
+                && after1.pending.is_none()
+            {
+                // 2 巡目（4プライ＝偶数プライ）: 自分次ターン(リーサル確認→軽量ビーム) → 相手次ターン反撃
+                let p2 = if mcts.next_lethal
+                    && search_lethal(&after1, p, &DEFAULT_LETHAL_OPTIONS).is_some()
+                {
+                    1.0
+                } else {
+                    let next_root = Rc::new(after1.clone());
+                    let own_end = match best_plan_last(&next_root, p, &next_own_env) {
+                        Some((_, last)) => (*last).clone(),
+                        None => after1.clone(),
+                    };
+                    if own_end.phase == Phase::Ended {
+                        score_to_prob(pl.eval_state(&own_end))
+                    } else {
+                        let after2 =
+                            simulate_opponent_turn_by_search(&own_end, p, &mut r, &opp2_env);
+                        score_to_prob(pl.eval_after(&after2))
+                    }
+                };
+                mcts.depth1_mix * p1 + (1.0 - mcts.depth1_mix) * p2
+            } else {
+                p1
+            };
+
+            if opts.rescore_mix > 0.0 {
+                (1.0 - opts.rescore_mix) * sim_prob + opts.rescore_mix * end_probs[chosen]
+            } else {
+                sim_prob
+            }
+        };
+
+        visits[chosen] += 1;
+        sum_prob[chosen] += prob;
+    }
+
+    // 各最初の手ごとに最も評価の高い候補を返す（訪問回数の多い候補の平均確率を使用）
+    let mut result: Vec<(Action, Plan)> = Vec::new();
+    for c in 0..cands.len() {
+        if visits[c] == 0 {
+            continue;
+        }
+        let node = &terminals[cands[c]];
+        // 訪問回数が少ない候補の運の上振れを抑えるため、微小な信頼ペナルティを加味したスコア
+        let mean_q = sum_prob[c] / visits[c] as f64;
+        let value = mean_q - 0.02 / (visits[c] as f64).sqrt();
+        let replace = match result.iter().find(|(k, _)| *k == node.first) {
+            None => true,
+            Some((_, cur)) => value > cur.value,
+        };
+        if replace {
+            let plan = Plan {
+                action: node.first.clone(),
+                value,
+                steps: pl.steps_of(node.path),
+                reads: Vec::new(),
+            };
+            match result.iter_mut().find(|(k, _)| *k == node.first) {
+                Some(e) => e.1 = plan,
+                None => result.push((node.first.clone(), plan)),
+            }
+        }
     }
     result
 }
@@ -1386,7 +1758,13 @@ impl SearchAgent {
         // 読み直した手の、choose_action の totals と同じ順（決定化ごとに plan_turn が返した順で、初めて出たところ）
         let mut totals: Vec<usize> = Vec::new();
         for sample in 0..opts.samples {
-            let det = Rc::new(determinize(real, p, rng, opts.peek_opp_hand));
+            let det = Rc::new(determinize_with_belief(
+                real,
+                p,
+                rng,
+                opts.peek_opp_hand,
+                opts.belief_opp_hand,
+            ));
             let mut trace = PlanTrace::default();
             let plans = plan_turn_traced(&det, p, &env, rng, true, Some(&mut trace));
             roots.push((*det).clone());
@@ -1557,7 +1935,13 @@ impl SearchAgent {
         let mut sum = 0.0;
         for &seed in seeds {
             let mut r = Rng::new(seed);
-            let d = determinize(base, p, &mut r, self.opts.peek_opp_hand);
+            let d = determinize_with_belief(
+                base,
+                p,
+                &mut r,
+                self.opts.peek_opp_hand,
+                self.opts.belief_opp_hand,
+            );
             sum += read_once(&pl, &d, &mut r).0;
         }
         sum / seeds.len() as f64 - pl.leftover(end)
@@ -1670,7 +2054,13 @@ impl Agent for SearchAgent {
         };
         let mut totals: Vec<Total> = Vec::new();
         for _ in 0..opts.samples {
-            let det = Rc::new(determinize(real, p, rng, opts.peek_opp_hand));
+            let det = Rc::new(determinize_with_belief(
+                real,
+                p,
+                rng,
+                opts.peek_opp_hand,
+                opts.belief_opp_hand,
+            ));
             for (k, sample) in plan_turn(&det, p, &env, rng, true) {
                 match totals.iter_mut().find(|t| t.action == k) {
                     Some(t) => {

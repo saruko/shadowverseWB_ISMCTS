@@ -2,8 +2,8 @@
 //! 変わったら、AI の変更が相手に漏れたのなら yardstick.rs に書き写して戻す。戻せないなら版を上げて指紋を書き直す
 
 use svwb_engine::runner::yardstick::{
-    fingerprint, fingerprint_of, Reference, FINGERPRINT, STRONG_FINGERPRINT, STRONG_VERSION,
-    VERSION,
+    fingerprint, fingerprint_of, Reference, BOT_FINGERPRINT, BOT_VERSION, FINGERPRINT,
+    STRONG_FINGERPRINT, STRONG_VERSION, VERSION,
 };
 
 #[test]
@@ -21,5 +21,14 @@ fn strong_yardstick_reference_unchanged() {
     assert_eq!(
         f, STRONG_FINGERPRINT,
         "強い相手の物差し {STRONG_VERSION} の相手の手が変わりました（src/runner/yardstick.rs の先頭の説明を見る）"
+    );
+}
+
+#[test]
+fn bot_yardstick_reference_unchanged() {
+    let f = fingerprint_of(Reference::Bot);
+    assert_eq!(
+        f, BOT_FINGERPRINT,
+        "凍結 bot の物差し {BOT_VERSION} の相手の手が変わりました（src/runner/yardstick.rs の先頭の説明を見る）"
     );
 }

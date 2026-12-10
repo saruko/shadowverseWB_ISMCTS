@@ -4,9 +4,11 @@
 //! （scripts/valueNetOption.ts）。TypeScript 版とともに消した実験用の項目（exhaustive 等）は、既定の値のときだけ受け付ける。
 
 use crate::ai::aidata::{weights_from, AI_DATA_JSON};
+use crate::ai::entitynet::{EntityNet, ETBIN_MAGIC};
 use crate::ai::rhino::{rhino_pass_lethal, rhino_search_options, RHINO_POTENTIAL};
 use crate::ai::search::{
-    ExtraEval, MulliganMode, OpponentSearch, OwnNextSearch, ScoreTurnEnd, SearchOptions,
+    ExtraEval, MacroMctsOptions, MulliganMode, OpponentSearch, OwnNextSearch, ScoreTurnEnd,
+    SearchOptions,
 };
 use crate::ai::valuenet::ValueNet;
 use crate::json::Json;
@@ -34,11 +36,39 @@ pub fn model_eval(net: Arc<ValueNet>) -> ExtraEval {
     Arc::new(move |s, p, phase| net.eval(s, p, phase))
 }
 
-/// 補正のモデルのファイルを読む（モデルと、そのファイルの JSON）
+/// 補正のモデルのファイルを読む（モデルと、その baseWeights の JSON）
 pub fn load_model(path: &str) -> Result<(Arc<ValueNet>, Json), String> {
     let net = ValueNet::load(path)?;
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path} を読めません: {e}"))?;
-    Ok((Arc::new(net), Json::parse(&text)?))
+    let base_text = serde_json::to_string(&net.base_weights)
+        .map_err(|e| format!("{path} の baseWeights を変換できません: {e}"))?;
+    let base = Json::parse(&base_text)?;
+    let mut file = Json::Obj(Vec::new());
+    file.set("baseWeights", base);
+    Ok((Arc::new(net), file))
+}
+
+/// 学習した評価の補正のモデル（.json / .vnbin / .etbin）を読み込み、ExtraEval・baseWeights・(Policy付きなら)EntityNet を返す
+fn load_eval_fn(path: &str) -> Result<(ExtraEval, Json, Option<Arc<EntityNet>>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path} を読めません: {e}"))?;
+    if bytes.starts_with(ETBIN_MAGIC) {
+        let net = Arc::new(EntityNet::from_etbin(&bytes).map_err(|e| format!("{path}: {e}"))?);
+        let base_text = serde_json::to_string(&net.base_weights)
+            .map_err(|e| format!("{path} の baseWeights を変換できません: {e}"))?;
+        let base = Json::parse(&base_text)?;
+        let pnet = if net.has_policy() {
+            Some(net.clone())
+        } else {
+            None
+        };
+        let eval_fn: ExtraEval = Arc::new(move |s, p, phase| net.eval(s, p, phase));
+        return Ok((eval_fn, base, pnet));
+    }
+    let (net, file) = load_model(path)?;
+    let base = file
+        .get("baseWeights")
+        .cloned()
+        .unwrap_or(Json::Obj(Vec::new()));
+    Ok((model_eval(net), base, None))
 }
 
 /// 設定の JSON に `"valueNet"` があれば、学習した補正を入れた設定に直す（applyValueNetOption）。
@@ -54,11 +84,7 @@ pub fn apply_value_net(mut raw: Json) -> Result<(Json, Option<ExtraEval>), Strin
             Ok((raw, None))
         }
         Some(Json::Str(path)) => {
-            let (net, file) = load_model(&path)?;
-            let base = file
-                .get("baseWeights")
-                .cloned()
-                .unwrap_or(Json::Obj(Vec::new()));
+            let (eval_fn, base, _) = load_eval_fn(&path)?;
             let extra = match raw.get("weights") {
                 Some(w @ Json::Obj(_)) => w.clone(),
                 _ => Json::Obj(Vec::new()),
@@ -68,7 +94,7 @@ pub fn apply_value_net(mut raw: Json) -> Result<(Json, Option<ExtraEval>), Strin
                 search_weights_json().spread(&base).spread(&extra),
             );
             raw.set("extraEval", Json::Func);
-            Ok((raw, Some(model_eval(net))))
+            Ok((raw, Some(eval_fn)))
         }
         Some(_) => Err("\"valueNet\" にはモデルのファイル名か false を渡します".into()),
     }
@@ -140,6 +166,59 @@ pub fn search_options(
             "dominance" => o.dominance = flag(k, v)?,
             "reusePlan" => o.reuse_plan = flag(k, v)?,
             "peekOppHand" => o.peek_opp_hand = flag(k, v)?,
+            "beliefOppHand" => o.belief_opp_hand = flag(k, v)?,
+            "mcts" => {
+                o.mcts = match v {
+                    Json::Null => None,
+                    Json::Obj(_) => {
+                        let def = MacroMctsOptions::default();
+                        Some(MacroMctsOptions {
+                            sims: match v.get("sims") {
+                                None => def.sims,
+                                Some(x) => count("mcts.sims", x)?,
+                            },
+                            root_k: match v.get("rootK") {
+                                None => def.root_k,
+                                Some(x) => count("mcts.rootK", x)?,
+                            },
+                            depth: match v.get("depth") {
+                                None => def.depth,
+                                Some(x) => count("mcts.depth", x)?,
+                            },
+                            opp_width: match v.get("oppWidth") {
+                                None => def.opp_width,
+                                Some(x) => count("mcts.oppWidth", x)?,
+                            },
+                            next_width: match v.get("nextWidth") {
+                                None => def.next_width,
+                                Some(x) => count("mcts.nextWidth", x)?,
+                            },
+                            opp2_width: match v.get("opp2Width") {
+                                None => def.opp2_width,
+                                Some(x) => count("mcts.opp2Width", x)?,
+                            },
+                            c_puct: match v.get("cPuct") {
+                                None => def.c_puct,
+                                Some(x) => number("mcts.cPuct", x)?,
+                            },
+                            depth1_mix: match v.get("depth1Mix") {
+                                None => def.depth1_mix,
+                                Some(x) => number("mcts.depth1Mix", x)?,
+                            },
+                            next_lethal: match v.get("nextLethal") {
+                                None => def.next_lethal,
+                                Some(x) => flag("mcts.nextLethal", x)?,
+                            },
+                        })
+                    }
+                    _ => {
+                        return Err(format!(
+                            "\"mcts\" は null かオブジェクト: {}",
+                            v.stringify()
+                        ))
+                    }
+                }
+            }
             "oppFuse" => o.opp_fuse = flag(k, v)?,
             "oppHandCommon" => o.opp_hand_common = flag(k, v)?,
             "reuseAgree" => o.reuse_agree = flag(k, v)?,
@@ -256,6 +335,34 @@ pub fn search_options(
                                 .into(),
                         ),
                     }
+            }
+            "leafValueNet" => {
+                match v {
+                    Json::Null | Json::Bool(false) => {
+                        o.leaf_extra_eval = None;
+                        o.policy_prior = None;
+                    }
+                    Json::Str(path) => {
+                        let (eval_fn, _, pnet) = load_eval_fn(path)?;
+                        o.leaf_extra_eval = Some(eval_fn);
+                        if pnet.is_some() {
+                            o.policy_prior = pnet;
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "\"leafValueNet\" にはモデルのファイル名か null/false を渡します"
+                                .into(),
+                        )
+                    }
+                };
+            }
+            "policyPriorMix" => {
+                let x = number(k, v)?;
+                if !(0.0..=1.0).contains(&x) {
+                    return Err(format!("\"policyPriorMix\" は 0 以上 1 以下: {x}"));
+                }
+                o.policy_prior_mix = x;
             }
             "weights" => {
                 o.weights = match v {

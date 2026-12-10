@@ -7,6 +7,7 @@ pub mod aidata;
 pub mod converging;
 pub mod damage_bound;
 pub mod determinize;
+pub mod entitynet;
 pub mod eval;
 pub mod exact_lethal;
 pub mod greedy;

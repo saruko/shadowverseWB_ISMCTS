@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 /// カード・クレストごとの入力の種類。モデルはこの並びの部分列を持つ（足す前のモデルも読める）。
 /// 後ろの 4 つは場のフォロワーの攻撃力・体力（カードごとの合計を 5 で割る）。カードの枚数だけでは、
 /// バフを受けたナイトと素のナイトを区別できない（docs/ai-notes.md「補正の入力に攻撃力・体力を足す」）
-pub const ZONES: [&str; 14] = [
+pub const ZONES: [&str; 17] = [
     "myHand",
     "myHandBoost",
     "myBoard",
@@ -26,6 +26,9 @@ pub const ZONES: [&str; 14] = [
     "myBoardDef",
     "oppBoardAtk",
     "oppBoardDef",
+    "myDeck",
+    "oppGrave",
+    "myGrave",
 ];
 /// 数値の入力（ZONES と同じく、モデルはこの並びの部分列を持つ）。
 /// "after" より後ろは場のフォロワーの合計とキーワードを持つ数（同上）。
@@ -146,12 +149,12 @@ pub struct ValueNet {
     scalar_slot: [Option<usize>; SCALARS.len()],
     n_zones: usize,
     hidden: usize,
-    w1: Vec<f64>,
-    b1: Vec<f64>,
+    w1: Vec<f32>,
+    b1: Vec<f32>,
     /// 最初の隠れ層の後に足す隠れ層（重み・バイアス）
-    layers: Vec<(Vec<f64>, Vec<f64>)>,
-    w2: Vec<f64>,
-    b2: f64,
+    layers: Vec<(Vec<f32>, Vec<f32>)>,
+    w2: Vec<f32>,
+    b2: f32,
     a: f64,
     c: f64,
     /// 出発点の評価の重み（SEARCH_WEIGHTS のうち変える項目）
@@ -170,7 +173,7 @@ struct BoardNet {
     grant_slot: HashMap<usize, usize>,
     n_grants: usize,
     /// 層（重み・バイアス）。最初の層の入力は vocab のカード・grants・features の順
-    layers: Vec<(Vec<f64>, Vec<f64>)>,
+    layers: Vec<(Vec<f32>, Vec<f32>)>,
     /// 最後の層の大きさ
     out: usize,
 }
@@ -199,13 +202,22 @@ impl BoardNet {
             feature_slot,
             grant_slot,
             n_grants: raw.grants.len(),
-            layers: raw.layers.into_iter().map(|l| (l.w, l.b)).collect(),
+            layers: raw
+                .layers
+                .into_iter()
+                .map(|l| {
+                    (
+                        l.w.into_iter().map(|x| x as f32).collect(),
+                        l.b.into_iter().map(|x| x as f32).collect(),
+                    )
+                })
+                .collect(),
             out: last,
         })
     }
 
     /// 場のカード 1 枚の入力（疎。valueNet.ts の boardCardInput）
-    fn card_input(&self, net: &ValueNet, c: &OnBoard, out: &mut Vec<(usize, f64)>) {
+    fn card_input(&self, net: &ValueNet, c: &OnBoard, out: &mut Vec<(usize, f32)>) {
         out.clear();
         let v = net.vocab_len;
         if let Some(k) = net.vocab_card[c.card as usize] {
@@ -216,21 +228,21 @@ impl BoardNet {
                 out.push((v + g, 1.0));
             }
         }
-        let mut f = [0.0f64; BOARD_FEATURES.len()];
-        let b = |x: bool| if x { 1.0 } else { 0.0 };
+        let mut f = [0.0f32; BOARD_FEATURES.len()];
+        let b = |x: bool| if x { 1.0f32 } else { 0.0f32 };
         if c.is_follower {
             let atk = c.attack_value();
             f[0] = 1.0;
-            f[1] = atk as f64 / 5.0;
-            f[2] = c.defense as f64 / 5.0;
-            f[3] = (c.max_defense - c.defense) as f64 / 5.0;
+            f[1] = atk as f32 / 5.0;
+            f[2] = c.defense as f32 / 5.0;
+            f[3] = (c.max_defense - c.defense) as f32 / 5.0;
             f[4] = b(c.evolve == Evolve::Evolved);
             f[5] = b(c.evolve == Evolve::SuperEvolved);
-            f[15] = (c.max_attacks - 1) as f64;
+            f[15] = (c.max_attacks - 1) as f32;
             f[16] = b(c.cannot_attack_until.is_some());
         } else {
-            f[17] = c.countdown.unwrap_or(0) as f64 / 3.0;
-            f[18] = c.sigils.unwrap_or(0) as f64 / 3.0;
+            f[17] = c.countdown.unwrap_or(0) as f32 / 3.0;
+            f[18] = c.sigils.unwrap_or(0) as f32 / 3.0;
         }
         for (i, slot) in f[BOARD_KEYWORD0..BOARD_KEYWORD0 + KEYWORD_NAMES.len()]
             .iter_mut()
@@ -261,7 +273,7 @@ impl BoardNet {
                 buf.h.clear();
                 buf.h.extend_from_slice(b0);
                 for &(i, x) in &buf.input {
-                    for (hj, &r) in buf.h.iter_mut().zip(&w0[i * m..i * m + m]) {
+                    for (hj, &r) in buf.h[..m].iter_mut().zip(&w0[i * m..i * m + m]) {
                         *hj += x * r;
                     }
                 }
@@ -274,7 +286,7 @@ impl BoardNet {
                         if x == 0.0 {
                             continue;
                         }
-                        for (oj, &r) in buf.h2.iter_mut().zip(&w[i * m..i * m + m]) {
+                        for (oj, &r) in buf.h2[..m].iter_mut().zip(&w[i * m..i * m + m]) {
                             *oj += x * r;
                         }
                     }
@@ -289,7 +301,7 @@ impl BoardNet {
     }
 }
 
-fn relu(h: &mut [f64]) {
+fn relu(h: &mut [f32]) {
     for x in h.iter_mut() {
         if *x < 0.0 {
             *x = 0.0;
@@ -300,10 +312,10 @@ fn relu(h: &mut [f64]) {
 /// 場のカードのネットワークの計算に使う場所
 #[derive(Default)]
 struct BoardBuf {
-    input: Vec<(usize, f64)>,
-    h: Vec<f64>,
-    h2: Vec<f64>,
-    sums: Vec<f64>,
+    input: Vec<(usize, f32)>,
+    h: Vec<f32>,
+    h2: Vec<f32>,
+    sums: Vec<f32>,
 }
 
 impl ValueNet {
@@ -358,11 +370,20 @@ impl ValueNet {
             scalar_slot,
             n_zones: raw.zones.len(),
             hidden: raw.hidden,
-            w1: raw.w1,
-            b1: raw.b1,
-            layers: raw.layers.into_iter().map(|l| (l.w, l.b)).collect(),
-            w2: raw.w2,
-            b2: raw.b2,
+            w1: raw.w1.into_iter().map(|x| x as f32).collect(),
+            b1: raw.b1.into_iter().map(|x| x as f32).collect(),
+            layers: raw
+                .layers
+                .into_iter()
+                .map(|l| {
+                    (
+                        l.w.into_iter().map(|x| x as f32).collect(),
+                        l.b.into_iter().map(|x| x as f32).collect(),
+                    )
+                })
+                .collect(),
+            w2: raw.w2.into_iter().map(|x| x as f32).collect(),
+            b2: raw.b2 as f32,
             a: raw.a,
             c: raw.c,
             base_weights: raw.base_weights,
@@ -371,13 +392,94 @@ impl ValueNet {
         })
     }
 
-    /// ファイル（npm run td が書き出すモデル）から読む
+    /// ファイル（npm run td / td_train_gpu.py が書き出す .json または .vnbin モデル）から読む
     pub fn load(path: &str) -> Result<ValueNet, String> {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("{path} を読めません: {e}"))?;
-        let raw: RawValueNet = serde_json::from_str(&text)
+        let bytes = std::fs::read(path).map_err(|e| format!("{path} を読めません: {e}"))?;
+        if bytes.starts_with(VNBIN_MAGIC) {
+            return ValueNet::from_vnbin(&bytes).map_err(|e| format!("{path}: {e}"));
+        }
+        let raw: RawValueNet = serde_json::from_slice(&bytes)
             .map_err(|e| format!("{path} は ValueNetModel ではありません: {e}"))?;
         ValueNet::new(raw)
+    }
+
+    /// バイナリ形式（.vnbin、SVWB_VN1）から直接 f32 として読み込む
+    pub fn from_vnbin(bytes: &[u8]) -> Result<ValueNet, String> {
+        if bytes.len() < 16 || !bytes.starts_with(VNBIN_MAGIC) {
+            return Err("VNBIN のヘッダが不正です".into());
+        }
+        let dtype = bytes[8];
+        if dtype != 1 && dtype != 2 {
+            return Err(format!("VNBIN の dtype が未対応です: {dtype}"));
+        }
+        let meta_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        let payload_start = 16usize
+            .checked_add(meta_len)
+            .ok_or_else(|| "VNBIN のメタデータ長が不正です".to_string())?;
+        if bytes.len() < payload_start {
+            return Err("VNBIN のメタデータが途中で切れています".into());
+        }
+        let meta: VnBinMeta = serde_json::from_slice(&bytes[16..payload_start])
+            .map_err(|e| format!("VNBIN のメタデータ JSON が不正です: {e}"))?;
+        if meta.kind != "td-value-net" || meta.version != 1 {
+            return Err("ValueNetModel の kind・version が違います".into());
+        }
+        let (Some(zone_slot), Some(scalar_slot)) = (
+            subsequence_slots(&meta.zones, &ZONES),
+            subsequence_slots(&meta.scalars, &SCALARS),
+        ) else {
+            return Err("ValueNetModel の入力の並びが今のコードと違います".into());
+        };
+        let n_base = meta.zones.len() * meta.vocab.len() + meta.scalars.len();
+        let mut cursor = &bytes[payload_start..];
+        let w1 = read_vnbin_vec(&mut cursor, n_base * meta.hidden, dtype)?;
+        let b1 = read_vnbin_vec(&mut cursor, meta.hidden, dtype)?;
+        let mut layers = Vec::with_capacity(meta.layer_sizes.len());
+        let mut prev = meta.hidden;
+        for &m in &meta.layer_sizes {
+            let w = read_vnbin_vec(&mut cursor, prev * m, dtype)?;
+            let b = read_vnbin_vec(&mut cursor, m, dtype)?;
+            layers.push((w, b));
+            prev = m;
+        }
+        let w2 = read_vnbin_vec(&mut cursor, prev, dtype)?;
+        if !cursor.is_empty() {
+            return Err(format!(
+                "VNBIN の末尾に余分なデータがあります ({} bytes)",
+                cursor.len()
+            ));
+        }
+        let d = data();
+        let mut vocab_card = vec![None; d.cards.len()];
+        let mut vocab_crest = vec![None; d.crests.len()];
+        for (k, id) in meta.vocab.iter().enumerate() {
+            if let Some(c) = id.strip_prefix("crest:") {
+                if let Some(n) = d.crests.iter().position(|x| x.id == c) {
+                    vocab_crest[n] = Some(k);
+                }
+            } else if let Some(&c) = d.card_by_id.get(id) {
+                vocab_card[c as usize] = Some(k);
+            }
+        }
+        Ok(ValueNet {
+            vocab_card,
+            vocab_crest,
+            vocab_len: meta.vocab.len(),
+            zone_slot,
+            scalar_slot,
+            n_zones: meta.zones.len(),
+            hidden: meta.hidden,
+            w1,
+            b1,
+            layers,
+            w2,
+            b2: meta.b2 as f32,
+            a: meta.a,
+            c: meta.c,
+            base_weights: meta.base_weights,
+            n_base,
+            board: None,
+        })
     }
 
     /// 数値の入力 name（SCALARS の 1 つ）を持つか
@@ -393,11 +495,16 @@ impl ValueNet {
         self.w2.iter().all(|&x| x == 0.0) && self.b2 == 0.0 && self.c == 0.0
     }
 
+    /// カードの vocab 添字（vocab に無ければ None）
+    pub fn card_vocab_idx(&self, c: crate::data::CardIdx) -> Option<usize> {
+        self.vocab_card[c as usize]
+    }
+
     /// 入力（encodeState。添字と値を、最初に現れた順に）。場のカードのネットワークの出力（入力の末尾）は含まない
     /// （自己対戦の書き出しの "x"。学習が "b" から作る）
     pub fn encode(&self, s: &GameState, p: PlayerIndex, phase: ValuePhase) -> Vec<(usize, f64)> {
         let mut acc = Acc(Vec::new());
-        encode(self, s, p, phase, &mut acc);
+        encode_into(self, s, p, phase, |i, x| acc.add(i, x));
         acc.0
     }
 
@@ -408,17 +515,18 @@ impl ValueNet {
         }
         let hn = self.hidden;
         BUF.with(|buf| {
-            let (acc, h, h2) = &mut *buf.borrow_mut();
-            acc.0.clear();
-            encode(self, s, p, phase, acc);
+            let (h, h2) = &mut *buf.borrow_mut();
             h.clear();
             h.extend_from_slice(&self.b1);
-            for &(i, x) in &acc.0 {
-                let row = &self.w1[i * hn..i * hn + hn];
-                for (hj, &r) in h.iter_mut().zip(row) {
-                    *hj += x * r;
+            let w1 = &self.w1;
+            // エンコードしながら第 1 層アキュムレータへ直接加算（Acc の線形探索・中間アロケーションを排除）
+            encode_into(self, s, p, phase, |i, x| {
+                let xf = x as f32;
+                let row = &w1[i * hn..i * hn + hn];
+                for (hj, &r) in h[..hn].iter_mut().zip(row) {
+                    *hj += xf * r;
                 }
-            }
+            });
             // 場のカードのネットワークの出力（入力の末尾）
             if let Some(board) = &self.board {
                 BOARD_BUF.with(|bb| {
@@ -429,17 +537,14 @@ impl ValueNet {
                             continue;
                         }
                         let i = self.n_base + t;
-                        for (hj, &r) in h.iter_mut().zip(&self.w1[i * hn..i * hn + hn]) {
+                        let row = &w1[i * hn..i * hn + hn];
+                        for (hj, &r) in h[..hn].iter_mut().zip(row) {
                             *hj += x * r;
                         }
                     }
                 });
             }
-            for hj in h.iter_mut() {
-                if *hj < 0.0 {
-                    *hj = 0.0;
-                }
-            }
+            relu(h);
             // 足した隠れ層（valueNet.ts の forwardRest と同じ順で足す）
             for (w, b) in &self.layers {
                 let m = b.len();
@@ -449,22 +554,19 @@ impl ValueNet {
                     if x == 0.0 {
                         continue;
                     }
-                    for (oj, &r) in h2.iter_mut().zip(&w[i * m..i * m + m]) {
+                    let row = &w[i * m..i * m + m];
+                    for (oj, &r) in h2[..m].iter_mut().zip(row) {
                         *oj += x * r;
                     }
                 }
-                for oj in h2.iter_mut() {
-                    if *oj < 0.0 {
-                        *oj = 0.0;
-                    }
-                }
+                relu(h2);
                 std::mem::swap(h, h2);
             }
             let mut z = self.b2;
             for (&hj, &w2) in h.iter().zip(&self.w2) {
                 z += hj * w2;
             }
-            (self.c + z) / self.a
+            (self.c + z as f64) / self.a
         })
     }
 }
@@ -529,22 +631,21 @@ impl Acc {
             None => self.0.push((i, v)),
         }
     }
-    #[inline]
-    fn set(&mut self, i: usize, v: f64) {
-        match self.0.iter_mut().find(|(k, _)| *k == i) {
-            Some(e) => e.1 = v,
-            None => self.0.push((i, v)),
-        }
-    }
 }
 
-fn encode(net: &ValueNet, s: &GameState, p: PlayerIndex, phase: ValuePhase, acc: &mut Acc) {
+fn encode_into<F: FnMut(usize, f64)>(
+    net: &ValueNet,
+    s: &GameState,
+    p: PlayerIndex,
+    phase: ValuePhase,
+    mut emit: F,
+) {
     let v = net.vocab_len;
     let card_k = |c: crate::data::CardIdx| net.vocab_card[c as usize];
     let mut add = |zone: usize, k: Option<usize>, x: f64| {
         if let (Some(z), Some(k)) = (net.zone_slot[zone], k) {
             if x != 0.0 {
-                acc.add(z * v + k, x);
+                emit(z * v + k, x);
             }
         }
     };
@@ -600,6 +701,24 @@ fn encode(net: &ValueNet, s: &GameState, p: PlayerIndex, phase: ValuePhase, acc:
             }
         }
     }
+    // 自分の残り山札（既知情報）と、相手・自分の破壊されたフォロワー・アミュレット（公開情報）
+    for c in &me.deck {
+        add(14, card_k(c.card), 1.0 / 3.0);
+    }
+    for &c in opp
+        .graveyard_followers
+        .iter()
+        .chain(opp.destroyed_amulets.iter())
+    {
+        add(15, card_k(c), 1.0 / 3.0);
+    }
+    for &c in me
+        .graveyard_followers
+        .iter()
+        .chain(me.destroyed_amulets.iter())
+    {
+        add(16, card_k(c), 1.0 / 3.0);
+    }
     let base = net.n_zones * v;
     let b = |x: bool| if x { 1.0 } else { 0.0 };
     let (m, o) = (&sums[0], &sums[1]);
@@ -653,15 +772,82 @@ fn encode(net: &ValueNet, s: &GameState, p: PlayerIndex, phase: ValuePhase, acc:
     for (j, &x) in scalars.iter().enumerate() {
         if let Some(k) = net.scalar_slot[j] {
             if x != 0.0 {
-                acc.set(base + k, x);
+                emit(base + k, x);
             }
         }
     }
 }
 
 thread_local! {
-    static BUF: RefCell<(Acc, Vec<f64>, Vec<f64>)> = const { RefCell::new((Acc(Vec::new()), Vec::new(), Vec::new())) };
+    static BUF: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
     static BOARD_BUF: RefCell<BoardBuf> = RefCell::new(BoardBuf::default());
+}
+
+const VNBIN_MAGIC: &[u8; 8] = b"SVWB_VN1";
+
+#[derive(serde::Deserialize)]
+struct VnBinMeta {
+    kind: String,
+    version: i32,
+    vocab: Vec<String>,
+    zones: Vec<String>,
+    scalars: Vec<String>,
+    hidden: usize,
+    #[serde(default)]
+    layer_sizes: Vec<usize>,
+    b2: f64,
+    a: f64,
+    c: f64,
+    #[serde(rename = "baseWeights", default)]
+    base_weights: serde_json::Map<String, serde_json::Value>,
+}
+
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = if (bits & 0x8000) != 0 {
+        -1.0f32
+    } else {
+        1.0f32
+    };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x03ff) as u32;
+    if exp == 0 {
+        if frac == 0 {
+            sign * 0.0
+        } else {
+            sign * (frac as f32) * 2.0f32.powi(-24)
+        }
+    } else if exp == 31 {
+        if frac == 0 {
+            sign * f32::INFINITY
+        } else {
+            f32::NAN
+        }
+    } else {
+        sign * (1.0 + (frac as f32) / 1024.0) * 2.0f32.powi(exp - 15)
+    }
+}
+
+fn read_vnbin_vec(cursor: &mut &[u8], count: usize, dtype: u8) -> Result<Vec<f32>, String> {
+    let elem_size = if dtype == 1 { 4 } else { 2 };
+    let need = count
+        .checked_mul(elem_size)
+        .ok_or_else(|| "VNBIN の要素数が大きすぎます".to_string())?;
+    if cursor.len() < need {
+        return Err("VNBIN の重みデータが途中で切れています".into());
+    }
+    let (chunk, rest) = cursor.split_at(need);
+    *cursor = rest;
+    let mut out = Vec::with_capacity(count);
+    if dtype == 1 {
+        for b in chunk.chunks_exact(4) {
+            out.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        }
+    } else {
+        for b in chunk.chunks_exact(2) {
+            out.push(f16_to_f32(u16::from_le_bytes([b[0], b[1]])));
+        }
+    }
+    Ok(out)
 }
 
 /// 探索の extraEval（既定の補正。評価の点数の単位）。
@@ -672,4 +858,55 @@ pub fn value_net_eval(s: &GameState, p: PlayerIndex, phase: ValuePhase) -> f64 {
         return rotation_value_net().map_or(0.0, |net| net.eval(s, p, phase));
     }
     default_value_net().eval(s, p, phase)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_conversion_matches_ieee754() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xbc00), -1.0);
+        assert_eq!(f16_to_f32(0x4000), 2.0);
+        assert_eq!(f16_to_f32(0x3800), 0.5);
+        // 最小の非正規化数 = 2^-24
+        assert!((f16_to_f32(0x0001) - 2.0f32.powi(-24)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn vnbin_roundtrip_f16_and_f32() {
+        let meta = serde_json::json!({
+            "kind": "td-value-net",
+            "version": 1,
+            "vocab": ["10001110"],
+            "zones": ["myHand", "myDeck", "oppGrave", "myGrave"],
+            "scalars": ["myHp"],
+            "hidden": 2,
+            "layer_sizes": [2],
+            "b2": 0.1,
+            "a": 0.08,
+            "c": 0.2,
+            "baseWeights": {}
+        });
+        let meta_bytes = serde_json::to_vec(&meta).unwrap();
+        // n_in = 4*1 + 1 = 5, w1: 10, b1: 2, l0.w: 4, l0.b: 2, w2: 2 => 計 20 要素
+        let weights: Vec<f32> = (0..20).map(|i| (i as f32 - 10.0) * 0.25).collect();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(VNBIN_MAGIC);
+        buf.extend_from_slice(&[1u8, 0, 0, 0]); // f32
+        buf.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&meta_bytes);
+        for &w in &weights {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        let net = ValueNet::from_vnbin(&buf).expect("vnbin f32 load");
+        assert_eq!(net.hidden, 2);
+        assert_eq!(net.n_zones, 4);
+        assert_eq!(net.w1.len(), 10);
+        assert_eq!(net.layers.len(), 1);
+        assert!((net.w1[0] - (-2.5)).abs() < 1e-6);
+        assert!((net.w2[1] - 2.25).abs() < 1e-6);
+    }
 }

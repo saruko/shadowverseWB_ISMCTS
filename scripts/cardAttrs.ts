@@ -169,9 +169,12 @@ export function rowCanOccur(zone: string, vocabId: string): boolean {
     case "myHand":
     case "myHandBoost":
     case "oppHandRevealed":
+    case "myDeck":
       return true;
     case "myBoard":
     case "oppBoard":
+    case "oppGrave":
+    case "myGrave":
       return c.type !== "spell";
     case "myBoardCountdown":
       return c.type === "amulet";

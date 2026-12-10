@@ -34,6 +34,9 @@ export const VALUE_ZONES = [
   "myBoardDef",
   "oppBoardAtk",
   "oppBoardDef",
+  "myDeck",
+  "oppGrave",
+  "myGrave",
 ] as const;
 
 /**

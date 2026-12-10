@@ -1,11 +1,16 @@
-//! 強さの物差し: 固定した相手との勝率を測り、版ごとに記録する。相手は 2 つ:
+//! 強さの物差し: 固定した相手との勝率を測り、版ごとに記録する。相手は 3 つ:
 //!
 //! - 物差し（`classic`）: 学習した補正を入れる前の探索 AI（2026-10-16 の search-classic）を凍結したもの
 //! - 強い相手の物差し（`strong`）: 2026-10-22 の既定の探索 AI（補正 s2b・相手のターンを幅 16 で読む）を凍結したもの。
 //!   補正は `yardstick/strong-1-net.json`（data/value-net.json の写し）から読む
+//! - 凍結 bot の物差し（`bot`）: 2026-12-05 の貪欲法の AI（クラスごとに調整した重みの 1 手読み）を凍結したもの。
+//!   計画書の「仕様凍結したルールベース bot」で、デッキはローテーション（第10弾環境）の 14 個（`yardstick/bot-1-decks`）。
+//!   重みは `yardstick/bot-1-weights.json`（DEFAULT_WEIGHTS と data/ai-weights.json の写し）。組の 2 試合は別のシードで打つ。
+//!   測る AI のマリガンは渡した設定のまま（ローテーションのデッキは、既定ならコスト 4 以上を返す）
 //!
-//!   svwb yardstick [--ref classic|strong] [--opts '<設定JSON>'] [--games 1000] [--start 0] [--label 名前] [--record]
-//!   svwb yardstick fingerprint [--ref classic|strong]
+//!   svwb yardstick [--ref classic|strong|bot] [--opts '<設定JSON>'] [--games 1000] [--start 0] [--label 名前] [--record]
+//!   svwb yardstick --ref bot --subject random [--games 500]   ランダムな AI を凍結 bot と打たせる（bot が弱すぎないかの確かめ）
+//!   svwb yardstick fingerprint [--ref classic|strong|bot]
 //!
 //! 試合の組み方とシードは compare と同じ（同じデッキの組で席とデッキを入れ替えて 2 試合ずつ。--games 1000 で 2000 試合）。
 //! 強い相手は組の 2 試合を同じシードで打つ（compare の既定の鏡。同じ AI どうしはちょうど 50%）。
@@ -18,16 +23,22 @@
 //! 指紋が変わったら、AI の変更が相手に漏れたのなら漏れた分をここに書き写して元に戻す。
 //! ルールの修正などで戻せないなら版（`VERSION`・`STRONG_VERSION`）を上げて指紋を書き直し、表を新しく始める（違う版の行どうしは比べない）。
 
-use super::compare::{compare_pair, compare_seed, pair_stats, play_compare_game};
+use super::compare::{compare_pair, compare_seed, compare_setup, pair_stats, play_compare_game};
+use super::deck_compare::read_deck;
 use super::options::{compare_options, model_eval};
 use super::parallel::parallel_map;
 use super::{compare_decks, fixed, seconds_since, Tally};
-use crate::ai::aidata::{weights_from, Weights};
+use crate::ai::aidata::{class_weights_json, weights_from, Weights};
+use crate::ai::eval::EvalWeights;
+use crate::ai::greedy::choose_greedy;
+use crate::ai::rhino::deck_class_of;
 use crate::ai::search::{MulliganMode, OpponentSearch, ScoreTurnEnd, SearchAgent, SearchOptions};
 use crate::ai::valuenet::ValueNet;
-use crate::ai::Agent;
+use crate::ai::{Agent, RandomAgent, Rng};
 use crate::canonical::{action_canon, fnv};
+use crate::data::{ClassId, Deck};
 use crate::sim::play_match;
+use crate::state::{Action, GameState};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -38,10 +49,19 @@ pub const VERSION: u32 = 3;
 pub const FINGERPRINT: &str = "efc7e5ba";
 
 /// 強い相手の物差しの版
-pub const STRONG_VERSION: u32 = 2;
+pub const STRONG_VERSION: u32 = 3;
 
 /// 強い相手どうしの決まった試合の手順のハッシュ
-pub const STRONG_FINGERPRINT: &str = "8492c675";
+pub const STRONG_FINGERPRINT: &str = "b28b42a1";
+
+/// 凍結 bot の物差しの版
+pub const BOT_VERSION: u32 = 1;
+
+/// 凍結 bot どうしの決まった試合の手順のハッシュ
+pub const BOT_FINGERPRINT: &str = "1cc64184";
+
+/// 凍結 bot の重み（2026-12-05 の DEFAULT_WEIGHTS と data/ai-weights.json を書き写したもの）
+const BOT_WEIGHTS: &str = include_str!("../../yardstick/bot-1-weights.json");
 
 /// 相手の評価関数の重み（2026-10-16 の SEARCH_WEIGHTS を書き写したもの。2026-10-22 の SEARCH_WEIGHTS も同じなので、強い相手もこれを使う）
 const REFERENCE_WEIGHTS: &str = r#"{"myHp":0.7,"oppHp":1,"attack":1,"defense":0.8,"followerBase":1,"tempAttack":0.3,"keywords":1,"amulet":1.5,"sigil":0.5,"sigilAmulet":1.5,"countdownDecay":0.8,"jeanneSync":0,"oppBoard":1.1,"myHand":0.6,"oppHand":0.3,"ep":1.5,"sep":5,"extraPp":1,"maxPp":8,"crest":3,"graveyard":0.05,"lethalRange":10,"lethalAttack":0.3,"fusionSet":3.6,"kuonReserve":8,"evoReserve":3,"sevoReserve":6,"kerberosReserve":0,"lastWords":1,"lastWordsSummon":0.5,"handStorm":0,"boostCard":1,"boost":0.2,"boostCap":5,"hold":{"90072110":0.6,"90072120":0.6,"90073110":1.2,"90073120":1.7999999999999998,"90073130":1.7999999999999998,"90074110":4.8},"doomed":0.3,"ppLeft":0,"extraPpExpiring":0,"passive":0}"#;
@@ -80,6 +100,9 @@ pub fn reference_options() -> SearchOptions {
         pass_lethal_search: None,
         beam_pp: 0.0,
         extra_eval: None,
+        leaf_extra_eval: None,
+        policy_prior: None,
+        policy_prior_mix: 0.5,
         opp_extra_eval: None,
         weights: Some(Arc::new(reference_weights())),
         opponent_search: None,
@@ -87,6 +110,8 @@ pub fn reference_options() -> SearchOptions {
         opp_hand_samples: 1,
         opp_hand_common: false,
         peek_opp_hand: false,
+        belief_opp_hand: false,
+        mcts: None,
         opp_fuse: false,
         danger_rescore: 0,
         rescore_mix: 0.0,
@@ -153,6 +178,9 @@ pub fn strong_reference_options() -> SearchOptions {
         pass_lethal_search: None,
         beam_pp: 0.0,
         extra_eval: Some(model_eval(strong_net())),
+        leaf_extra_eval: None,
+        policy_prior: None,
+        policy_prior_mix: 0.5,
         opp_extra_eval: None,
         weights: Some(Arc::new(reference_weights())),
         opponent_search: Some(OpponentSearch {
@@ -164,6 +192,8 @@ pub fn strong_reference_options() -> SearchOptions {
         opp_hand_samples: 12,
         opp_hand_common: true,
         peek_opp_hand: false,
+        belief_opp_hand: false,
+        mcts: None,
         opp_fuse: false,
         danger_rescore: 0,
         rescore_mix: 0.0,
@@ -174,6 +204,102 @@ pub fn strong_reference_options() -> SearchOptions {
     }
 }
 
+/// 凍結 bot のクラスごとの重み（`{ ...default, ...classes[クラス] }`。クラスの分が無ければ default）
+fn bot_weights(cls: ClassId) -> Weights {
+    let v: serde_json::Value = serde_json::from_str(BOT_WEIGHTS).expect("凍結 bot の重み");
+    let base = v["default"].as_object().expect("凍結 bot の重みの default");
+    let w = match v["classes"].get(cls.name()).and_then(|c| c.as_object()) {
+        Some(o) => class_weights_json(base, o),
+        None => base.clone(),
+    };
+    weights_from(w).expect("凍結 bot の重み")
+}
+
+/// 凍結 bot（2026-12-05 の貪欲法の AI `TunedGreedyAgent` を書き写したもの。重みは `bot_weights`）
+#[derive(Default)]
+pub struct FrozenBot {
+    weights: Vec<(ClassId, EvalWeights)>,
+}
+
+impl Agent for FrozenBot {
+    fn choose_action(&mut self, state: &GameState, legal: &[Action], rng: &mut Rng) -> Action {
+        let p = state
+            .pending
+            .as_ref()
+            .map(|pd| pd.player())
+            .unwrap_or(state.active);
+        let cls = deck_class_of(state, p);
+        let i = match self.weights.iter().position(|(c, _)| *c == cls) {
+            Some(i) => i,
+            None => {
+                self.weights.push((cls, EvalWeights::new(bot_weights(cls))));
+                self.weights.len() - 1
+            }
+        };
+        choose_greedy(state, legal, rng, false, &self.weights[i].1, false)
+    }
+}
+
+/// 凍結 bot の物差しのデッキ（2026-12-05 の data/decks-rotation の写し。ファイル名の順）
+fn bot_decks() -> Vec<&'static Deck> {
+    static DECKS: OnceLock<Vec<&'static Deck>> = OnceLock::new();
+    DECKS
+        .get_or_init(|| {
+            let dir = format!(
+                "{}/yardstick/bot-{BOT_VERSION}-decks",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let mut files: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap_or_else(|e| panic!("{dir} を読めません: {e}"))
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "txt"))
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            files.sort();
+            files
+                .iter()
+                .map(|f| {
+                    let d =
+                        read_deck(f).unwrap_or_else(|e| panic!("凍結 bot の物差しのデッキ: {e}"));
+                    &*Box::leak(Box::new(d))
+                })
+                .collect()
+        })
+        .clone()
+}
+
+/// 試合番号 g を、測る AI（探索 AI。subject が None ならランダムな AI）と凍結 bot で打つ
+/// （席・デッキ・シードは compare の --no-mirror と同じ決め方）。測る AI のデッキ名と、勝ったか
+fn play_bot_game(
+    subject: Option<&SearchOptions>,
+    decks: &[&'static Deck],
+    g: u32,
+    swap: bool,
+) -> (String, bool) {
+    let (a_seat, seats, seed) = compare_setup(decks, g, swap, false);
+    let mut a: Box<dyn Agent> = match subject {
+        Some(o) => Box::new(SearchAgent::new(o.clone())),
+        None => Box::new(RandomAgent),
+    };
+    let mut b = FrozenBot::default();
+    let mut agents: [&mut dyn Agent; 2] = if a_seat == 0 {
+        [a.as_mut(), &mut b]
+    } else {
+        [&mut b, a.as_mut()]
+    };
+    let end = play_match(
+        &mut agents,
+        [&seats[0].cards, &seats[1].cards],
+        seed,
+        |_, _| {},
+    );
+    let winner = end
+        .winner
+        .unwrap_or_else(|| panic!("勝者がいません（試合 {g}）"));
+    (seats[a_seat].name.clone(), winner == a_seat)
+}
+
 /// 物差しの相手
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reference {
@@ -181,6 +307,8 @@ pub enum Reference {
     Classic,
     /// 2026-10-22 の既定の探索 AI
     Strong,
+    /// 2026-12-05 の貪欲法の AI（凍結 bot。デッキはローテーション）
+    Bot,
 }
 
 impl Reference {
@@ -188,7 +316,8 @@ impl Reference {
         match s {
             "classic" => Ok(Reference::Classic),
             "strong" => Ok(Reference::Strong),
-            _ => Err(format!("--ref は classic か strong: {s}")),
+            "bot" => Ok(Reference::Bot),
+            _ => Err(format!("--ref は classic か strong か bot: {s}")),
         }
     }
 
@@ -196,6 +325,7 @@ impl Reference {
         match self {
             Reference::Classic => VERSION,
             Reference::Strong => STRONG_VERSION,
+            Reference::Bot => BOT_VERSION,
         }
     }
 
@@ -204,13 +334,32 @@ impl Reference {
         match self {
             Reference::Classic => FINGERPRINT,
             Reference::Strong => STRONG_FINGERPRINT,
+            Reference::Bot => BOT_FINGERPRINT,
         }
     }
 
-    pub fn options(self) -> SearchOptions {
+    /// 相手が探索 AI ならその設定（凍結 bot は None）
+    pub fn search_options(self) -> Option<SearchOptions> {
         match self {
-            Reference::Classic => reference_options(),
-            Reference::Strong => strong_reference_options(),
+            Reference::Classic => Some(reference_options()),
+            Reference::Strong => Some(strong_reference_options()),
+            Reference::Bot => None,
+        }
+    }
+
+    /// 相手の AI
+    pub fn opponent(self) -> Box<dyn Agent> {
+        match self.search_options() {
+            Some(o) => Box::new(SearchAgent::new(o)),
+            None => Box::new(FrozenBot::default()),
+        }
+    }
+
+    /// 試合に使うデッキ
+    pub fn decks(self) -> Vec<&'static Deck> {
+        match self {
+            Reference::Bot => bot_decks(),
+            _ => compare_decks(),
         }
     }
 
@@ -224,24 +373,26 @@ impl Reference {
         match self {
             Reference::Classic => format!("物差し {VERSION}"),
             Reference::Strong => format!("強い相手の物差し {STRONG_VERSION}"),
+            Reference::Bot => format!("凍結 bot の物差し {BOT_VERSION}"),
         }
     }
 }
 
-/// 相手どうしで試合 0〜6 を席とデッキを入れ替えて 14 試合打ち、手順と勝者のハッシュを返す
+/// 相手どうしで、デッキの数だけの試合（試合 0〜6。凍結 bot は 0〜13）を席とデッキを入れ替えて打ち、手順と勝者のハッシュを返す
 pub fn fingerprint_of(r: Reference) -> String {
-    let decks = compare_decks();
-    let reference = r.options();
-    let tasks: Vec<(u32, bool)> = (0..7).flat_map(|g| [(g, false), (g, true)]).collect();
+    let decks = r.decks();
+    let tasks: Vec<(u32, bool)> = (0..decks.len() as u32)
+        .flat_map(|g| [(g, false), (g, true)])
+        .collect();
     let lines = parallel_map(
         &tasks,
         |&(g, swap), _| {
             let (da, db) = compare_pair(&decks, g, swap);
-            let mut a = SearchAgent::new(reference.clone());
-            let mut b = SearchAgent::new(reference.clone());
+            let mut a = r.opponent();
+            let mut b = r.opponent();
             let mut log = Vec::new();
             let end = play_match(
-                &mut [&mut a as &mut dyn Agent, &mut b],
+                &mut [a.as_mut(), b.as_mut()],
                 [&da.cards, &db.cards],
                 compare_seed(g, swap, r.mirror()),
                 |_, act| log.push(action_canon(act)),
@@ -323,7 +474,11 @@ fn section_header(r: Reference, decks: &[String]) -> String {
         .into_iter()
         .map(String::from)
         .collect::<Vec<_>>();
-    cols.extend(decks.iter().map(|d| short_name(d).to_string()));
+    // 凍結 bot の物差しは同じクラスのデッキが複数あるので、デッキの名前のまま
+    cols.extend(decks.iter().map(|d| match r {
+        Reference::Bot => d.clone(),
+        _ => short_name(d).to_string(),
+    }));
     cols.push("1 試合".into());
     format!(
         "## {}（指紋 {}）\n\n| {} |\n|{}\n",
@@ -379,6 +534,7 @@ pub fn main(argv: &[String]) -> Result<(), String> {
     let mut games = 1000u32;
     let mut start = 0u32;
     let mut label = String::new();
+    let mut random = false;
     let mut write = false;
     let only_fingerprint = argv.first().map(|s| s.as_str()) == Some("fingerprint");
     let mut i = only_fingerprint as usize;
@@ -398,6 +554,13 @@ pub fn main(argv: &[String]) -> Result<(), String> {
             "--games" if !only_fingerprint => games = int(value(i)?)?,
             "--start" if !only_fingerprint => start = int(value(i)?)?,
             "--label" if !only_fingerprint => label = value(i)?,
+            "--subject" if !only_fingerprint => {
+                random = match value(i)?.as_str() {
+                    "search" => false,
+                    "random" => true,
+                    s => return Err(format!("--subject は search か random: {s}")),
+                }
+            }
             "--record" if !only_fingerprint => {
                 write = true;
                 i += 1;
@@ -422,9 +585,15 @@ pub fn main(argv: &[String]) -> Result<(), String> {
     if write && label.is_empty() {
         return Err("--record には --label で名前を付けます".into());
     }
-    let subject = compare_options(&opts_text).map_err(|e| format!("--opts: {e}"))?;
-    let decks = compare_decks();
-    if decks.len() != 7 {
+    if random && r != Reference::Bot {
+        return Err("--subject random は --ref bot のときだけ".into());
+    }
+    let subject_options = compare_options(&opts_text).map_err(|e| format!("--opts: {e}"))?;
+    if random {
+        opts_text = "random".into();
+    }
+    let decks = r.decks();
+    if r != Reference::Bot && decks.len() != 7 {
         return Err("比較用のデッキは 7 つの想定です".into());
     }
     let fp = fingerprint_of(r);
@@ -439,7 +608,8 @@ pub fn main(argv: &[String]) -> Result<(), String> {
         }
         eprintln!("注意: {msg}");
     }
-    let reference = r.options();
+    let reference = r.search_options();
+    let subject = (!random).then_some(&subject_options);
     let mirror = r.mirror();
     let tasks: Vec<(u32, bool)> = (0..games)
         .flat_map(|k| [(start + k, false), (start + k, true)])
@@ -447,7 +617,10 @@ pub fn main(argv: &[String]) -> Result<(), String> {
     let t0 = Instant::now();
     let results = parallel_map(
         &tasks,
-        |&(g, swap), _| play_compare_game(&subject, &reference, &decks, g, swap, mirror),
+        |&(g, swap), _| match &reference {
+            Some(o) => play_compare_game(&subject_options, o, &decks, g, swap, mirror),
+            None => play_bot_game(subject, &decks, g, swap),
+        },
         |done, total, _, _| {
             if done % 200 == 0 || done == total {
                 eprint!("\r{done}/{total}");
@@ -486,6 +659,13 @@ pub fn main(argv: &[String]) -> Result<(), String> {
         println!(
             "組（同じシード）: 2 勝 {}・1 勝 {}・0 勝 {}",
             pairs[2], pairs[1], pairs[0]
+        );
+    }
+    if r == Reference::Bot && !random {
+        // 計画書の合格基準（段階1）: 1000 戦で、勝率の 95% 信頼区間の下限が 80% 超
+        println!(
+            "95% 信頼区間の下限: {}%（合格基準は 80% 超）",
+            fixed((p - 1.96 * se) * 100.0, 1)
         );
     }
     println!("{}", per_deck.line());

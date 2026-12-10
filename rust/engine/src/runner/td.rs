@@ -58,6 +58,7 @@ use super::parallel::parallel_map;
 use super::{compare_decks, fixed, seconds_since, Tally};
 use crate::ai::aidata::{ai_data, weights_with};
 use crate::ai::determinize::determinize;
+use crate::ai::entitynet::encode_action_pointer;
 use crate::ai::eval::{evaluate_with, EvalWeights};
 use crate::ai::mulligan::default_deck_name_of;
 use crate::ai::search::{MulliganMode, SearchAgent, SearchOptions};
@@ -119,6 +120,10 @@ struct Model {
     check: bool,
     /// ターン末の後に書く想像の局面の数（--imagined）
     imagined: usize,
+    /// ターン開始時の合法手と選択行動を Pointer 形式で書き出す（--policy）
+    policy: bool,
+    /// 相手の実際の手札の vocab 添字を補助タスク（Opponent Belief）用に書き出す（--belief）
+    belief: bool,
 }
 
 fn model_options(net: Arc<ValueNet>, opp_beam: bool, classic: bool) -> Result<Model, String> {
@@ -151,6 +156,8 @@ fn model_options(net: Arc<ValueNet>, opp_beam: bool, classic: bool) -> Result<Mo
         board: false,
         check: false,
         imagined: 0,
+        policy: false,
+        belief: false,
     })
 }
 
@@ -180,6 +187,7 @@ fn write_sample(
     phase: ValuePhase,
     explored: bool,
     board: bool,
+    policy_info: Option<(&[Action], &Action)>,
 ) {
     let x = m.net.encode(s, p, phase);
     out.push_str(&format!(
@@ -216,6 +224,47 @@ fn write_sample(
             ",\"z\":{}",
             js_num(round_precision(m.net.eval(s, p, phase), 12))
         ));
+    }
+    if let Some((legal, chosen)) = policy_info {
+        let mut encoded: Vec<(u8, u8, u8)> = Vec::new();
+        let mut chosen_idx: Option<usize> = None;
+        for a in legal {
+            if let Some(triple) = encode_action_pointer(s, p, a) {
+                if a == chosen && chosen_idx.is_none() {
+                    chosen_idx = Some(encoded.len());
+                }
+                encoded.push(triple);
+            }
+        }
+        if let Some(ci) = chosen_idx {
+            out.push_str(",\"p\":{\"a\":[");
+            for (i, (t, src, dst)) in encoded.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!("[{t},{src},{dst}]"));
+            }
+            out.push_str(&format!("],\"c\":{ci}}}"));
+        }
+    }
+    if m.belief && phase != ValuePhase::Imagined {
+        let opp = &s.players[opponent(p)];
+        let mut ids: Vec<usize> = Vec::new();
+        for h in &opp.hand {
+            if let Some(k) = m.net.card_vocab_idx(h.card) {
+                if !ids.contains(&k) {
+                    ids.push(k);
+                }
+            }
+        }
+        out.push_str(",\"oh\":[");
+        for (i, k) in ids.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&k.to_string());
+        }
+        out.push(']');
     }
     out.push('}');
 }
@@ -437,19 +486,29 @@ fn play_out(
                     counts: &mut [usize; 2],
                     s: &GameState,
                     phase: ValuePhase,
-                    ex: bool| {
+                    ex: bool,
+                    policy_info: Option<(&[Action], &Action)>| {
             if counts[actor] > 0 {
                 samples[actor].push(',');
             }
             counts[actor] += 1;
-            write_sample(&mut samples[actor], m, s, actor, phase, ex, m.board);
+            write_sample(
+                &mut samples[actor],
+                m,
+                s,
+                actor,
+                phase,
+                ex,
+                m.board,
+                policy_info,
+            );
         };
         // 自分のターンの最初の局面（相手のターンを読んだ後に探索が評価する局面と同じ）
-        if state.phase == Phase::Main
+        let is_turn_start = state.phase == Phase::Main
             && state.pending.is_none()
             && state.active == actor
-            && seen[actor] != state.players[actor].turn_count
-        {
+            && seen[actor] != state.players[actor].turn_count;
+        if is_turn_start {
             seen[actor] = state.players[actor].turn_count;
             // 前のターンの読み（相手のターン中の選択で読んだもの等）は使わない
             agents[actor].take_reads(actor);
@@ -475,18 +534,27 @@ fn play_out(
                     Some(choices[(next_float() * choices.len() as f64).floor() as usize].clone());
                 explored += 1;
             }
+        }
+        let was_explored = action.is_some();
+        let action = match action {
+            Some(a) => a,
+            None => agents[actor].choose_action(&state, &legal, &mut agent_rng),
+        };
+        if is_turn_start {
+            let pol = if m.policy && !was_explored {
+                Some((legal.as_slice(), &action))
+            } else {
+                None
+            };
             push(
                 &mut samples,
                 &mut counts,
                 &state,
                 ValuePhase::After,
-                action.is_some(),
+                was_explored,
+                pol,
             );
         }
-        let action = match action {
-            Some(a) => a,
-            None => agents[actor].choose_action(&state, &legal, &mut agent_rng),
-        };
         if matches!(action, Action::EndTurn)
             && state.phase == Phase::Main
             && state.pending.is_none()
@@ -494,7 +562,7 @@ fn play_out(
             let end = resolve_turn_end(&state);
             let end = end.as_ref().unwrap_or(&state);
             if end.phase != Phase::Ended {
-                push(&mut samples, &mut counts, end, ValuePhase::End, false);
+                push(&mut samples, &mut counts, end, ValuePhase::End, false, None);
                 // そのターンに選んだ並びの想像の局面から m.imagined 個（試合の乱数とは別の乱数で選ぶ）
                 let mut reads: Vec<_> = agents[actor]
                     .take_reads(actor)
@@ -503,7 +571,14 @@ fn play_out(
                     .collect();
                 for _ in 0..m.imagined.min(reads.len()) {
                     let x = reads.swap_remove(img_rng.int(reads.len()));
-                    push(&mut samples, &mut counts, &x, ValuePhase::Imagined, false);
+                    push(
+                        &mut samples,
+                        &mut counts,
+                        &x,
+                        ValuePhase::Imagined,
+                        false,
+                        None,
+                    );
                 }
             }
         }
@@ -596,14 +671,14 @@ fn compare_plans(
             continue;
         }
         let mut json = String::new();
-        write_sample(&mut json, m, label, p, ValuePhase::End, false, false);
+        write_sample(&mut json, m, label, p, ValuePhase::End, false, false, None);
         // ターン末が同じ局面になる並び（入力と点数が同じ）は 1 つだけ（--board でも選ぶ並びは変えない）
         if cands.iter().any(|x| x.2 == json) {
             continue;
         }
         let full = if m.board {
             let mut full = String::new();
-            write_sample(&mut full, m, label, p, ValuePhase::End, false, true);
+            write_sample(&mut full, m, label, p, ValuePhase::End, false, true, None);
             full
         } else {
             json.clone()
@@ -923,6 +998,16 @@ fn selfplay(args: &[(String, String)]) -> Result<(), String> {
         "0" => false,
         "1" => true,
         x => return Err(format!("--check は 0 か 1: {x}")),
+    };
+    m.policy = match arg(args, "policy").unwrap_or("0") {
+        "0" => false,
+        "1" => true,
+        x => return Err(format!("--policy は 0 か 1: {x}")),
+    };
+    m.belief = match arg(args, "belief").unwrap_or("0") {
+        "0" => false,
+        "1" => true,
+        x => return Err(format!("--belief は 0 か 1: {x}")),
     };
     let cmp = if cmp_k > 0.0 {
         Some(Compare {

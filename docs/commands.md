@@ -197,13 +197,15 @@ AI は deck-compare と同じ（どちらの側も今の既定）。
 ## yardstick
 
 ```sh
-npm run yardstick -- [--ref classic|strong] [--opts '<設定>'] [--games 1000] [--start 0] [--label 名前] [--record]
-npm run yardstick -- fingerprint [--ref classic|strong]
+npm run yardstick -- [--ref classic|strong|bot] [--opts '<設定>'] [--games 1000] [--start 0] [--label 名前] [--record]
+npm run yardstick -- --ref bot --subject random [--games 500]
+npm run yardstick -- fingerprint [--ref classic|strong|bot]
 ```
 
 固定した相手（凍結した探索 AI）との勝率。`--games 1000` で 2000 試合。相手は `--ref` で選ぶ:
 `classic`（既定。学習した補正なしの 2026-10-16 の探索 AI。組の 2 試合は `compare --no-mirror` と同じく別のシード）と
-`strong`（2026-10-22 の既定の探索 AI。組の 2 試合は `compare` の既定と同じく同じシードで、その日の既定の AI はちょうど 50%）。
+`strong`（2026-10-22 の既定の探索 AI。組の 2 試合は `compare` の既定と同じく同じシードで、その日の既定の AI はちょうど 50%）、
+`bot`（2026-12-05 の貪欲法の AI を凍結したもの。デッキはローテーションの 14 個で、計画書の合格基準を測る。`--subject random` はランダムな AI を bot と打たせる確かめ）。
 `--record` で `docs/yardstick.md` のその相手の表に 1 行足す（`--label` が要る）。`fingerprint` は相手が変わっていないかの確認用。
 
 ## svwb（Rust 版の CLI）

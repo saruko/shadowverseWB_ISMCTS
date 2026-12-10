@@ -12,6 +12,7 @@ pub mod mulligan_compare;
 pub mod options;
 pub mod parallel;
 pub mod rhino_compare;
+pub mod serve;
 pub mod td;
 pub mod yardstick;
 
