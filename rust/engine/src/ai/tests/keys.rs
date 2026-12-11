@@ -20,6 +20,22 @@ fn field<'a>(j: &'a Json, key: &str) -> &'a Json {
 }
 
 /// リーサル探索の局面のキー（lethal.ts の stateKey。with_hp でなければ rhinoLethal.ts の準備の局面のキー）
+/// 局面の JSON の正規形から、公開された変更の記録（publicMods）を除いたもの。
+/// 記録は局面の同一判定（state_eq）に入れない（ゴールデンの正規化と同じ。2026-12-11）
+fn canon_without_public(s: &GameState) -> String {
+    let mut j = state_to_json(s);
+    let players: Vec<Json> = arr(field(&j, "players"))
+        .iter()
+        .map(|pl| {
+            let mut pl = pl.clone();
+            pl.set("publicMods", Json::Null);
+            pl
+        })
+        .collect();
+    j.set("players", Json::Arr(players));
+    j.canonical()
+}
+
 fn lethal_key(s: &GameState, with_hp: bool) -> String {
     let j = state_to_json(s);
     let players = arr(field(&j, "players"))
@@ -99,6 +115,8 @@ fn turn_order_key(s: &GameState) -> String {
                 })
                 .collect();
             pl.set("deck", Json::Arr(deck));
+            // 公開された変更の記録（publicMods）は、局面の同一判定に入れない（ゴールデンの正規化と同じ。2026-12-11）
+            pl.set("publicMods", Json::Null);
             for k in ["hand", "board", "crests"] {
                 let v = sorted_without_ids(field(&pl, k));
                 pl.set(k, v);
@@ -137,7 +155,7 @@ type Key = fn(&GameState) -> String;
 fn eq_sets_match_json_sets() {
     // 同一判定でまとめた集合が JSON 文字列の集合と同じものをまとめ、JSON が同じ局面は同じハッシュになる
     let projections: [(Eq, Hash, Key); 3] = [
-        (state_eq, lethal_key_hash, canon),
+        (state_eq, lethal_key_hash, canon_without_public),
         (lethal_key_eq, lethal_key_hash, |s| lethal_key(s, true)),
         (setup_key_eq, setup_key_hash, |s| lethal_key(s, false)),
     ];

@@ -203,7 +203,7 @@ describe("第5弾", () => {
     expect(play(s, toHand(s, me, "優雅なる虫風花")).players[me].hand).toHaveLength(3);
   });
 
-  it("ローフラッド: +X/+X。進化時に手札を捨て、相手のデッキのコピー5枚を非公開で加える", () => {
+  it("ローフラッド: +X/+X。進化時に手札を捨て、相手のデッキのコピー6枚を非公開で加える（2026-11-26 の能力調整）", () => {
     let { s, me, opp } = setup({ turn: 10, oppDeck: Array(40).fill("箒星") });
     s.players[me].ep = 2;
     s.players[me].combo = 2;
@@ -213,9 +213,21 @@ describe("第5弾", () => {
     toHand(s, me, "綺羅星");
     const oppDeck = s.players[opp].deck.length;
     s = applyAction(s, { type: "evolve", iid: r.iid });
-    expect(handNames(s, me)).toEqual(Array(5).fill("箒星"));
+    expect(handNames(s, me)).toEqual(Array(6).fill("箒星"));
     expect(s.players[me].hand.every((h) => !h.revealed)).toBe(true);
+    expect(s.players[me].hand.every((h) => h.costMod === 0)).toBe(true);
     expect(s.players[opp].deck).toHaveLength(oppDeck);
+  });
+
+  it("ローフラッド: 超進化時は【進化時】で加えたカード（6枚）のコストを-1する（2026-11-26 の能力調整）", () => {
+    let { s, me } = setup({ turn: 10, oppDeck: Array(40).fill("箒星") });
+    s.players[me].sep = 2;
+    s = play(s, toHand(s, me, "天踏む《吊るされた男》・ローフラッド"));
+    const r = board(s, me)[0] as FollowerOnBoard;
+    toHand(s, me, "綺羅星");
+    s = applyAction(s, { type: "superEvolve", iid: r.iid });
+    expect(handNames(s, me)).toEqual(Array(6).fill("箒星"));
+    expect(s.players[me].hand.every((h) => h.costMod === -1 && !h.revealed)).toBe(true);
   });
 
   it("虫風花・ミロク: 進化時にもモードを選ぶ", () => {

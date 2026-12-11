@@ -31,6 +31,7 @@ fn new_player(deck: Vec<CardRef>) -> PlayerState {
         sep_evolved_this_turn: None,
         mulligan_done: false,
         ext: PlayerExt::default(),
+        public_mods: Shared::default(),
     }
 }
 
@@ -1060,6 +1061,9 @@ fn apply_play(s: &mut GameState, iid: Iid) {
     pl.combo += 1;
     if pl.ext.rotation {
         pl.ext.played_costs |= 1u32 << cd.cost.clamp(0, 31);
+        let v = pl.ext.played.make_mut();
+        let at = v.partition_point(|&x| x <= h.card);
+        v.insert(at, h.card);
     }
 
     let mut ctx = Ctx::new(p, iid);
@@ -1084,6 +1088,8 @@ fn apply_play(s: &mut GameState, iid: Iid) {
         s.players[p].graveyard += 1;
         // 手札の他のカードはスペルブーストされる
         let others: Vec<Iid> = s.players[p].hand.iter().map(|c| c.iid).collect();
+        // 手札のすべてのカードのスペルブーストの回数は公開情報（相手の AI が引き直した手札に当て直す）
+        s.log_public(p, others.clone(), None, false, PublicOp::Boost(1));
         for o in others {
             fire_spellboost(s, p, o, 1);
         }

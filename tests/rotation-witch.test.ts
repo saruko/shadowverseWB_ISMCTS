@@ -247,6 +247,20 @@ describe("第5弾", () => {
     expect(sigilCount(t, me)).toBe(0);
   });
 
+  it("エレメンタルガバナー: 超進化時に自分の場のゴーレム・フォロワー1枚を選び、それは【疾走】を持つ（2026-11-26 の能力調整）", () => {
+    const { s, me } = setup({ turn: 8 });
+    ready(s, me);
+    const g = toHand(s, me, "エレメンタルガバナー");
+    let t = play(s, g);
+    const golems = byName(t, me, "ガーディアンゴーレム");
+    expect(golems).toHaveLength(2);
+    const gov = byName(t, me, "エレメンタルガバナー")[0]!;
+    t = applyAction(t, { type: "superEvolve", iid: gov.iid });
+    t = applyAction(t, { type: "choose", targets: [golems[1]!.iid] });
+    expect(follower(t, golems[1]!.iid)?.keywords).toContain("storm");
+    expect(follower(t, golems[0]!.iid)?.keywords).not.toContain("storm");
+  });
+
   it("壮美なる明越花: 自分の場のフォロワーはそれぞれデッキのフォロワーのコピーに変身する", () => {
     const { s, me } = setup();
     toBoard(s, me, "クレイゴーレム");

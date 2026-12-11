@@ -1,7 +1,7 @@
 //! 学習した評価の補正（src/ai/valueNet.ts の encodeState・forwardValueNet・valueNetExtraEval）。
 
 use super::aidata::{ai_data, RawValueNet, RawValueNetBoard};
-use crate::data::{data, Ability, Kw, AMBUSH, BANE, BARRIER, KEYWORD_NAMES, WARD};
+use crate::data::{data, Ability, CardType, Kw, AMBUSH, BANE, BARRIER, KEYWORD_NAMES, WARD};
 use crate::state::*;
 use crate::state_json::ability_json_texts;
 use std::cell::RefCell;
@@ -33,8 +33,9 @@ pub const ZONES: [&str; 17] = [
 /// 数値の入力（ZONES と同じく、モデルはこの並びの部分列を持つ）。
 /// "after" より後ろは場のフォロワーの合計とキーワードを持つ数（同上）。
 /// "imagined" は、探索が相手のターンを読んだ後の想像の局面か（ValuePhase::Imagined。docs/ai-notes.md「読みの中の相手のずれを学習で直す」）。
-/// その後ろはローテーションで足した、このバトル中の記録（連携の数・進化した回数・信仰・プレイしたカードのコストの種類の数。スターターの対戦では 0）
-pub const SCALARS: [&str; 42] = [
+/// その後ろはローテーションで足した、このバトル中の記録（連携の数・進化した回数・信仰・プレイしたカードのコストの種類の数。スターターの対戦では 0）。
+/// "myMaxHp" より後ろ（N_STATE_SCALARS 個）は、それまで評価が見ていなかった状態（2026-12-11。state_scalars）
+pub const SCALARS: [&str; 68] = [
     "myHp",
     "oppHp",
     "myMaxPp",
@@ -77,12 +78,172 @@ pub const SCALARS: [&str; 42] = [
     "oppFaith",
     "myCosts",
     "oppCosts",
+    "myMaxHp",
+    "oppMaxHp",
+    "myCombo",
+    "myDeckBuffAtk",
+    "myDeckBuffDef",
+    "myHandCostCut",
+    "myHandBuffAtk",
+    "myHandBuffDef",
+    "myHandGauge",
+    "myEvidence",
+    "oppEvidence",
+    "mySilenced",
+    "oppSilenced",
+    "myNoAttack",
+    "oppNoAttack",
+    "myDamageCap",
+    "oppDamageCap",
+    "myDamageCapTo",
+    "oppDamageCapTo",
+    "myDamagePlus",
+    "oppDamagePlus",
+    "oppHandBuffAtk",
+    "oppHandBuffDef",
+    "oppHandCostCut",
+    "oppDeckBuffAtk",
+    "oppDeckBuffDef",
 ];
+
+/// SCALARS の末尾の、state_scalars で作る入力の数
+pub const N_STATE_SCALARS: usize = 26;
+
+/// それまで評価が見ていなかった状態（SCALARS の "myMaxHp" から後ろ、同じ並び）。
+/// 相手の手札・山札の中身・状態（伏せた情報）は使わない。相手の分は公開された変更の記録（PublicMod）から作る
+pub fn state_scalars(me: &PlayerState, opp: &PlayerState) -> [f64; N_STATE_SCALARS] {
+    let b = |x: bool| if x { 1.0 } else { 0.0 };
+    // 山札のフォロワー 1 枚あたりのバフ（ダストデイズのクレスト等。deck_kept に入る）
+    let deck_followers = me
+        .deck
+        .iter()
+        .filter(|r| card(r.card).ctype == CardType::Follower)
+        .count();
+    let (mut deck_atk, mut deck_def) = (0.0, 0.0);
+    for h in me
+        .deck_kept
+        .iter()
+        .filter(|h| card(h.card).ctype == CardType::Follower)
+    {
+        deck_atk += h.attack_mod as f64;
+        deck_def += h.defense_mod as f64;
+    }
+    let per = |x: f64| {
+        if deck_followers == 0 {
+            0.0
+        } else {
+            x / deck_followers as f64 / 5.0
+        }
+    };
+    // 手札のコストの変化（元のコスト − 今のコスト。下がれば正）とバフ・奥義ゲージ
+    let (mut cost_cut, mut hand_atk, mut hand_def, mut gauge) = (0.0, 0.0, 0.0, 0.0);
+    for h in &me.hand {
+        cost_cut += (card(h.card).cost - hand_cost(h)) as f64;
+        hand_atk += h.attack_mod as f64;
+        hand_def += h.defense_mod as f64;
+        gauge += h.ext.gauge_evolves as f64;
+    }
+    let evidence = |pl: &PlayerState| {
+        pl.board
+            .iter()
+            .map(|c| c.evidence.unwrap_or(0))
+            .sum::<i32>() as f64
+            / 3.0
+    };
+    // 能力すべてか【ラストワード】を失った場のカードの数
+    let silenced = |pl: &PlayerState| {
+        pl.board
+            .iter()
+            .filter(|c| c.ext.silenced || c.ext.lost_last_words)
+            .count() as f64
+            / 2.0
+    };
+    // ずっと攻撃できないフォロワーの数（ターン終了までのものは、評価する時点では切れるので数えない）
+    let no_attack = |pl: &PlayerState| {
+        pl.board
+            .iter()
+            .filter(|c| c.is_follower && c.ext.no_attack)
+            .count() as f64
+            / 2.0
+    };
+    // リーダーの受けるダメージの上限（あるか、上限の値）と加算
+    let cap = |pl: &PlayerState| b(pl.ext.leader_cap.is_some());
+    let cap_to = |pl: &PlayerState| pl.ext.leader_cap.map_or(0.0, |(_, to, _)| to as f64 / 5.0);
+    // 相手の伏せた手札・山札の各カードに公開された変更の合計（条件は見ない。「条件に合えばこれだけ変わった」の上限）
+    let opp_public = |iid: Iid| {
+        let (mut atk, mut def, mut cut) = (0.0, 0.0, 0.0);
+        for m in opp.public_mods.iter() {
+            if m.iids.binary_search(&iid).is_err() {
+                continue;
+            }
+            match m.op {
+                PublicOp::Buff { attack, defense } => {
+                    atk += attack as f64;
+                    def += defense as f64;
+                }
+                PublicOp::Cost {
+                    amount,
+                    temp: false,
+                } => cut -= amount as f64,
+                _ => {}
+            }
+        }
+        (atk, def, cut)
+    };
+    let (mut oh_atk, mut oh_def, mut oh_cut) = (0.0, 0.0, 0.0);
+    if !opp.public_mods.is_empty() {
+        for h in &opp.hand {
+            let (a, d, c) = opp_public(h.iid);
+            oh_atk += a;
+            oh_def += d;
+            oh_cut += c;
+        }
+    }
+    // 相手の山札は 1 枚あたり
+    let (mut od_atk, mut od_def) = (0.0, 0.0);
+    if !opp.public_mods.is_empty() && !opp.deck.is_empty() {
+        for r in &opp.deck {
+            let (a, d, _) = opp_public(r.iid);
+            od_atk += a;
+            od_def += d;
+        }
+        od_atk /= opp.deck.len() as f64;
+        od_def /= opp.deck.len() as f64;
+    }
+    [
+        me.leader_max_hp as f64 / 20.0,
+        opp.leader_max_hp as f64 / 20.0,
+        me.combo as f64 / 5.0,
+        per(deck_atk),
+        per(deck_def),
+        cost_cut / 5.0,
+        hand_atk / 5.0,
+        hand_def / 5.0,
+        gauge / 5.0,
+        evidence(me),
+        evidence(opp),
+        silenced(me),
+        silenced(opp),
+        no_attack(me),
+        no_attack(opp),
+        cap(me),
+        cap(opp),
+        cap_to(me),
+        cap_to(opp),
+        me.ext.leader_plus as f64 / 3.0,
+        opp.ext.leader_plus as f64 / 3.0,
+        oh_atk / 5.0,
+        oh_def / 5.0,
+        oh_cut / 5.0,
+        od_atk / 5.0,
+        od_def / 5.0,
+    ]
+}
 
 /// 場のカード 1 枚ごとの数値の入力（場のカードのネットワーク。valueNet.ts の BOARD_FEATURES。モデルはこの並びの部分列を持つ）。
 /// 値は自己対戦の書き出しの "b"（td.rs の write_board_card）から valueNet.ts の boardCardInput で作るものと同じ。
-/// 9 つのキーワードは KEYWORD_NAMES の順
-pub const BOARD_FEATURES: [&str; 19] = [
+/// 9 つのキーワードは KEYWORD_NAMES の順。"silenced" より後ろは 2026-12-11 に足した、それまで見ていなかった状態
+pub const BOARD_FEATURES: [&str; 26] = [
     "follower",
     "atk",
     "def",
@@ -102,7 +263,29 @@ pub const BOARD_FEATURES: [&str; 19] = [
     "cannotAttack",
     "countdown",
     "sigils",
+    "silenced",
+    "lostLastWords",
+    "crystal",
+    "noAttack",
+    "evidence",
+    "cycle",
+    "usedOptions",
 ];
+
+/// 場のカード 1 枚の、それまで評価が見ていなかった状態（BOARD_FEATURES の "silenced" から後ろ、同じ並び。
+/// Entity Transformer のトークンの特徴にも同じ値を入れる）
+pub fn board_state_features(c: &OnBoard) -> [f32; 7] {
+    let b = |x: bool| if x { 1.0f32 } else { 0.0f32 };
+    [
+        b(c.ext.silenced),
+        b(c.ext.lost_last_words),
+        b(c.ext.crystal),
+        b(c.is_follower && c.ext.no_attack),
+        c.evidence.unwrap_or(0) as f32 / 3.0,
+        c.ext.cycle as f32 / 3.0,
+        c.ext.used_options.count_ones() as f32 / 3.0,
+    ]
+}
 /// BOARD_FEATURES の最初のキーワード（ward）の位置
 const BOARD_KEYWORD0: usize = 6;
 
@@ -162,6 +345,17 @@ pub struct ValueNet {
     /// 補正の最初の層の入力のうち、局面から作る入力（encode）の数。場のカードのネットワークの出力はこの後ろに入る
     n_base: usize,
     board: Option<BoardNet>,
+    /// あれば f32 化（2026-12-11）より前の f64 の計算で評価する（load_exact。凍結した相手の手を変えないため）
+    exact: Option<Box<ExactWeights>>,
+}
+
+/// f32 化より前の計算に使う f64 の重み（場のカードのネットワークの無いモデルだけ）
+struct ExactWeights {
+    w1: Vec<f64>,
+    b1: Vec<f64>,
+    layers: Vec<(Vec<f64>, Vec<f64>)>,
+    w2: Vec<f64>,
+    b2: f64,
 }
 
 /// 場のカードのネットワーク（valueNet.ts の CompiledBoard）。場のカード 1 枚ずつを同じ層に通し、最後の層の値（ReLU の後）を
@@ -244,6 +438,7 @@ impl BoardNet {
             f[17] = c.countdown.unwrap_or(0) as f32 / 3.0;
             f[18] = c.sigils.unwrap_or(0) as f32 / 3.0;
         }
+        f[19..26].copy_from_slice(&board_state_features(c));
         for (i, slot) in f[BOARD_KEYWORD0..BOARD_KEYWORD0 + KEYWORD_NAMES.len()]
             .iter_mut()
             .enumerate()
@@ -389,7 +584,38 @@ impl ValueNet {
             base_weights: raw.base_weights,
             n_base,
             board,
+            exact: None,
         })
+    }
+
+    /// new と同じだが、評価は f32 化より前の f64 の計算で行う（強い相手の物差しなど、凍結した相手用）
+    pub fn new_exact(raw: RawValueNet) -> Result<ValueNet, String> {
+        if raw.board.is_some() {
+            return Err("f64 の計算は場のカードのネットワークの無いモデルだけです".into());
+        }
+        let exact = ExactWeights {
+            w1: raw.w1.clone(),
+            b1: raw.b1.clone(),
+            layers: raw
+                .layers
+                .iter()
+                .map(|l| (l.w.clone(), l.b.clone()))
+                .collect(),
+            w2: raw.w2.clone(),
+            b2: raw.b2,
+        };
+        let mut net = ValueNet::new(raw)?;
+        net.exact = Some(Box::new(exact));
+        Ok(net)
+    }
+
+    /// JSON のモデルを f64 の計算で使う形で読む（new_exact）
+    pub fn load_exact(path: &str) -> Result<ValueNet, String> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| format!("{path} を読めません: {e}"))?;
+        let raw: RawValueNet = serde_json::from_str(&text)
+            .map_err(|e| format!("{path} は ValueNetModel ではありません: {e}"))?;
+        ValueNet::new_exact(raw)
     }
 
     /// ファイル（npm run td / td_train_gpu.py が書き出す .json または .vnbin モデル）から読む
@@ -479,6 +705,7 @@ impl ValueNet {
             base_weights: meta.base_weights,
             n_base,
             board: None,
+            exact: None,
         })
     }
 
@@ -512,6 +739,9 @@ impl ValueNet {
     pub fn eval(&self, s: &GameState, p: PlayerIndex, phase: ValuePhase) -> f64 {
         if s.phase == Phase::Ended {
             return 0.0;
+        }
+        if let Some(e) = &self.exact {
+            return self.eval_exact(e, s, p, phase);
         }
         let hn = self.hidden;
         BUF.with(|buf| {
@@ -567,6 +797,59 @@ impl ValueNet {
                 z += hj * w2;
             }
             (self.c + z as f64) / self.a
+        })
+    }
+
+    /// f32 化より前の eval（f64。入力を Acc でまとめてから足す順も同じ）。凍結した相手の手を変えないため、計算の順番を変えない
+    fn eval_exact(
+        &self,
+        e: &ExactWeights,
+        s: &GameState,
+        p: PlayerIndex,
+        phase: ValuePhase,
+    ) -> f64 {
+        let hn = self.hidden;
+        EXACT_BUF.with(|buf| {
+            let (acc, h, h2) = &mut *buf.borrow_mut();
+            acc.0.clear();
+            encode_into(self, s, p, phase, |i, x| acc.add(i, x));
+            h.clear();
+            h.extend_from_slice(&e.b1);
+            for &(i, x) in &acc.0 {
+                let row = &e.w1[i * hn..i * hn + hn];
+                for (hj, &r) in h.iter_mut().zip(row) {
+                    *hj += x * r;
+                }
+            }
+            for hj in h.iter_mut() {
+                if *hj < 0.0 {
+                    *hj = 0.0;
+                }
+            }
+            for (w, b) in &e.layers {
+                let m = b.len();
+                h2.clear();
+                h2.extend_from_slice(b);
+                for (i, &x) in h.iter().enumerate() {
+                    if x == 0.0 {
+                        continue;
+                    }
+                    for (oj, &r) in h2.iter_mut().zip(&w[i * m..i * m + m]) {
+                        *oj += x * r;
+                    }
+                }
+                for oj in h2.iter_mut() {
+                    if *oj < 0.0 {
+                        *oj = 0.0;
+                    }
+                }
+                std::mem::swap(h, h2);
+            }
+            let mut z = e.b2;
+            for (&hj, &w2) in h.iter().zip(&e.w2) {
+                z += hj * w2;
+            }
+            (self.c + z) / self.a
         })
     }
 }
@@ -701,28 +984,35 @@ fn encode_into<F: FnMut(usize, f64)>(
             }
         }
     }
-    // 自分の残り山札（既知情報）と、相手・自分の破壊されたフォロワー・アミュレット（公開情報）
-    for c in &me.deck {
-        add(14, card_k(c.card), 1.0 / 3.0);
+    // 自分の残り山札（既知情報）と、相手・自分の破壊されたフォロワー・アミュレット（公開情報）。
+    // そのゾーンを持たないモデル（14 ゾーン）では評価のたびに山札・墓地を回さない
+    if net.zone_slot[14].is_some() {
+        for c in &me.deck {
+            add(14, card_k(c.card), 1.0 / 3.0);
+        }
     }
-    for &c in opp
-        .graveyard_followers
-        .iter()
-        .chain(opp.destroyed_amulets.iter())
-    {
-        add(15, card_k(c), 1.0 / 3.0);
+    if net.zone_slot[15].is_some() {
+        for &c in opp
+            .graveyard_followers
+            .iter()
+            .chain(opp.destroyed_amulets.iter())
+        {
+            add(15, card_k(c), 1.0 / 3.0);
+        }
     }
-    for &c in me
-        .graveyard_followers
-        .iter()
-        .chain(me.destroyed_amulets.iter())
-    {
-        add(16, card_k(c), 1.0 / 3.0);
+    if net.zone_slot[16].is_some() {
+        for &c in me
+            .graveyard_followers
+            .iter()
+            .chain(me.destroyed_amulets.iter())
+        {
+            add(16, card_k(c), 1.0 / 3.0);
+        }
     }
     let base = net.n_zones * v;
     let b = |x: bool| if x { 1.0 } else { 0.0 };
     let (m, o) = (&sums[0], &sums[1]);
-    let scalars: [f64; SCALARS.len()] = [
+    let head: [f64; SCALARS.len() - N_STATE_SCALARS] = [
         me.leader_hp as f64 / 20.0,
         opp.leader_hp as f64 / 20.0,
         me.max_pp as f64 / 10.0,
@@ -769,7 +1059,13 @@ fn encode_into<F: FnMut(usize, f64)>(
         me.ext.played_costs.count_ones() as f64 / 10.0,
         opp.ext.played_costs.count_ones() as f64 / 10.0,
     ];
-    for (j, &x) in scalars.iter().enumerate() {
+    // 足した入力を持たないモデルでは、評価のたびに山札・手札を回さない
+    let tail = if net.scalar_slot[head.len()..].iter().any(Option::is_some) {
+        state_scalars(me, opp)
+    } else {
+        [0.0; N_STATE_SCALARS]
+    };
+    for (j, &x) in head.iter().chain(&tail).enumerate() {
         if let Some(k) = net.scalar_slot[j] {
             if x != 0.0 {
                 emit(base + k, x);
@@ -780,6 +1076,7 @@ fn encode_into<F: FnMut(usize, f64)>(
 
 thread_local! {
     static BUF: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    static EXACT_BUF: RefCell<(Acc, Vec<f64>, Vec<f64>)> = const { RefCell::new((Acc(Vec::new()), Vec::new(), Vec::new())) };
     static BOARD_BUF: RefCell<BoardBuf> = RefCell::new(BoardBuf::default());
 }
 

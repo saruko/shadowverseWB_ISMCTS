@@ -223,6 +223,9 @@ npm run svwb -- mulligan-compare [--games 50] [--start 0] [--seed 1] [--a '{"mul
 npm run svwb -- td selfplay --model m.json --out d.jsonl [--games 100] [--start 0] [--eps 0.1] [--opp greedy|beam]
                 [--sampling classic|default] [--iv 0] [--ivZone hand|board|both|drawn] [--cmp 0] [--rollouts 8] [--board 1] [--check 0]
                 [--decks <デッキ>,…] [--vs <デッキ>]
+npm run svwb -- mine --games N --out 結果.jsonl [--start 0] [--decks <デッキ>,…] [--shallow '<設定>'] [--deep '<設定>']
+npm run svwb -- lethal-bench collect --games N --out 問題.jsonl [--start 0] [--decks <デッキ>,…] [--play '<設定>'] [--states 200000]
+npm run svwb -- lethal-bench solve --in 問題.jsonl [--opts '<設定>'] [--fail 解けなかった問題.jsonl]
 ```
 
 - `mulligan-compare`: マリガンの設定 A と B を同じシードの試合で打ち比べる（7 デッキ × 相手 6 デッキ × 席 2 × `--games`。`--decks` なら並べたデッキの全組）。相手は今の探索 AI（`--opp` でその設定）
@@ -230,6 +233,8 @@ npm run svwb -- td selfplay --model m.json --out d.jsonl [--games 100] [--start 
   `--decks` で、比較用の 7 デッキの代わりに並べたデッキ（デフォルトデッキの名前かデッキのテキストファイル）の全組を回す（例: `rust/engine/td-pool/royal-counter/*.txt`）。
   `--ivZone drawn` は、カードを引いた瞬間に手札から抜いて最後まで打つ介入（`td ivcheck` で「（引いたとき）」の行。デッキに 1 枚入れる価値に近い）。
   `--vs <デッキ>` で、どの試合も片方をそのデッキにし、もう片方（挑戦する側）だけ並べたデッキを回して、介入も挑戦する側だけにする（特定の相手との試合でのカードの価値を測る用）
+- `mine`: 悪手の候補を拾う（2026-12-11）。compare と同じ組み方で `--shallow`（既定 `{}`）どうしの試合を打ち、各ターンの最初の手番の局面で、`--shallow` と `--deep`（既定は引き直し 24 回・ビームの幅 256・読み直す手 8・相手のターンを読む幅 32）の「AI の考え」を同じシードで出して、1 局面 1 行の JSON Lines に書く。`gap` は deep から見た「deep の手の値 − shallow の手の値」（deep が shallow の手を読み直していなければ null で `shallowUnread`）。最初の手が違う局面だけ局面の JSON と両者の並びを書く。`deepLethal` が true で `shallowLethal` が false なら、shallow はリーサルを逃している。think は MCTS を使わないので、deep に `mcts` は効かない。本体は `rust/engine/src/runner/mine.rs`
+- `lethal-bench`: リーサルの問題集（2026-12-11）。`collect` は compare と同じ組み方で `--play`（既定 `{}`）どうしの試合を打ち、各ターンの最初の局面で、乱数に依らない手だけの全探索（局面数の上限 `--states`）が相手を倒しきる手順を見つけた局面を、1 問 1 行（局面の JSON・全探索の手順）で書く。`solve` は問題ごとに `--opts` の探索 AI でそのターンを打ち、ターンの終わりまでに勝った割合（リーサルを取れた割合）を出す。問題集のファイルを固定すれば AI の版どうしを同じ問題で比べられる（カードの能力が変わったら集め直す）。本体は `rust/engine/src/runner/lethal_bench.rs`
 
 ## td
 
@@ -324,5 +329,9 @@ JSON のオブジェクトで渡す。`{}` は今の探索 AI の既定。知ら
 - `opponentSearch`: `null`（相手のターンを読まない）か `{"beamWidth": …, "maxDepth": …, "extraEval": true|false}`
 - `weights`: `"default"`（基準の重み）か、変えたい項目だけのオブジェクト（`"holdScale"` で hold を何倍にするか）
 - `valueNet`: 学習した補正のファイル名か `false`（補正なし）
+- `inferOppDeck`: 相手の伏せたカード（手札・山札）を、相手の実際のデッキではなく、候補のデッキから推定したデッキで引き直す（実機と同じく相手のデッキリストを知らない条件。2026-12-11）。
+  デッキ（デフォルトデッキの名前かデッキのテキストファイル）をカンマで並べた文字列か、`{"decks": "a.txt,b.txt", "weights": [1, 2], "eps": 0.05}`。
+  候補は相手のクラスのデッキだけで、重みは「事前の重み × 相手がプレイした・場に出したカードのうち候補に無い種類ごとに eps」。クラスの合う候補が無ければ実際のデッキのまま。
+  選択肢を貪欲法で選ぶときの引き直し・リーサルの確かめ・マリガンは実際のデッキのまま
 
 例: `'{"lethal":false,"beamWidth":16,"weights":{"myHand":0.8}}'`

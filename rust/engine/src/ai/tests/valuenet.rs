@@ -481,3 +481,73 @@ fn imagined_input() {
         net.eval(&s, 0, ValuePhase::After)
     );
 }
+
+#[test]
+fn state_inputs_see_hidden_state() {
+    // それまで評価が見ていなかった状態（山札・手札のバフ、手札のコスト、コンボ、能力を失ったカード）を数値の入力にする（2026-12-11）
+    use crate::ai::valuenet::{board_state_features, state_scalars, N_STATE_SCALARS, SCALARS};
+    use crate::data::CardType;
+    assert_eq!(SCALARS[SCALARS.len() - N_STATE_SCALARS], "myMaxHp");
+    let mut s = mid_game();
+    let before = state_scalars(&s.players[0], &s.players[1]);
+    // 山札のフォロワー 1 枚に +2/+1（ダストデイズのクレストと同じく deck_kept に入る）
+    let is_follower = |r: &CardRef| card(r.card).ctype == CardType::Follower;
+    let n = s.players[0].deck.iter().filter(|r| is_follower(r)).count() as f64;
+    let r = *s.players[0]
+        .deck
+        .iter()
+        .find(|r| is_follower(r))
+        .expect("山札のフォロワー");
+    let mut h = s
+        .take_kept(0, r.iid)
+        .unwrap_or_else(|| s.new_hand_card(r.card, Some(r.iid)));
+    h.attack_mod += 2;
+    h.defense_mod += 1;
+    s.players[0].deck_kept.push(h);
+    // 手札のコストを 1 下げる
+    let i = s.players[0]
+        .hand
+        .iter()
+        .position(|h| hand_cost(h) >= 1)
+        .expect("コスト 1 以上の手札");
+    s.players[0].hand.make_mut()[i].cost_mod -= 1;
+    s.players[0].combo = 3;
+    // 相手の場のカード 1 枚が能力すべてを失う
+    let c = s.players[1].board.make_mut().first_mut().expect("相手の場");
+    assert!(!c.ext.silenced && !c.ext.lost_last_words);
+    c.ext.silenced = true;
+    assert_eq!(board_state_features(c)[0], 1.0);
+    let after = state_scalars(&s.players[0], &s.players[1]);
+    assert_close(after[2], 3.0 / 5.0);
+    assert_close(after[3] - before[3], 2.0 / n / 5.0);
+    assert_close(after[4] - before[4], 1.0 / n / 5.0);
+    assert_close(after[5] - before[5], 1.0 / 5.0);
+    assert_close(after[12] - before[12], 1.0 / 2.0);
+    // 相手のぶんは手札・山札の状態（伏せた情報）を変えても同じ
+    let mut t = s.clone();
+    for h in t.players[1].hand.make_mut().iter_mut() {
+        h.attack_mod += 5;
+        h.cost_mod -= 1;
+    }
+    t.players[1].deck_kept.clear();
+    assert_eq!(state_scalars(&t.players[0], &t.players[1]), after);
+    // 相手の山札全体に公開された +1/+2（PublicMod）は、山札 1 枚あたりの入力になる（2026-12-11）
+    let deck: Vec<Iid> = t.players[1].deck.iter().map(|r| r.iid).collect();
+    t.log_public(
+        1,
+        deck,
+        None,
+        false,
+        PublicOp::Buff {
+            attack: 1,
+            defense: 2,
+        },
+    );
+    let opp_logged = state_scalars(&t.players[0], &t.players[1]);
+    assert_close(opp_logged[24] - after[24], 1.0 / 5.0);
+    assert_close(opp_logged[25] - after[25], 2.0 / 5.0);
+    assert_eq!(
+        SCALARS[SCALARS.len() - N_STATE_SCALARS + 24],
+        "oppDeckBuffAtk"
+    );
+}

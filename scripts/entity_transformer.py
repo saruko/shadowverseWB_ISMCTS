@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import glob
 import json
 import math
@@ -68,10 +69,13 @@ ACTION_FUSE = 6
 ACTION_EXTRA_PP = 7
 NUM_ACTION_TYPES = 8
 
-# 動的エンティティ特徴の次元:
+# 動的エンティティ特徴の次元（rust/engine/src/ai/entitynet.rs と同じ並び）:
 # [is_follower, atk/5, def/5, dmg/5, evolved, super_evolved, boost/5, countdown/3, sigils/3,
-#  ward, storm, rush, bane, drain, ambush, intimidate, barrier, aura, extra_atk, cannot_atk]
-ENTITY_DYN_DIM = 20
+#  ward, storm, rush, bane, drain, ambush, intimidate, barrier, aura, extra_atk, cannot_atk,
+#  20〜26（場のカード。2026-12-11）: silenced, lost_last_words（手札も）, crystal, no_attack, evidence/3, cycle/3, used_options/3,
+#  27〜30（手札。2026-12-11）: コストの下がり/5, 攻撃力のバフ/5, 体力のバフ/5, 奥義ゲージ/5]
+# .etbin の meta の "dyn_dim" に書く（無ければ 20 として読む）
+ENTITY_DYN_DIM = 31
 
 # 静的カード属性の次元（data/cards.json から事前構築）:
 # [cost/10, base_atk/10, base_def/10, is_follower, is_spell, is_amulet,
@@ -160,7 +164,7 @@ class PointerPolicyHead(nn.Module):
         self.k_proj = nn.Linear(d_model, d_head)
         self.mlp = nn.Sequential(
             nn.Linear(d_model * 3, d_model),
-            nn.GELU(),
+            nn.GELU(approximate="tanh"),  # Rust の推論（entitynet.rs の gelu）と同じ式
             nn.Linear(d_model, 1),
         )
 
@@ -233,7 +237,8 @@ class EntityTransformerNet(nn.Module):
             nhead=n_heads,
             dim_feedforward=d_model * 2,
             dropout=dropout,
-            activation="gelu",
+            # Rust の推論（entitynet.rs の gelu）と同じ tanh 近似
+            activation=functools.partial(F.gelu, approximate="tanh"),
             batch_first=True,
             norm_first=True,
         )
@@ -245,7 +250,7 @@ class EntityTransformerNet(nn.Module):
         # Value Head: Global トークン + エンティティ Mean Pool -> スカラー補正 z
         self.value_head = nn.Sequential(
             nn.Linear(d_model * 2, d_model),
-            nn.GELU(),
+            nn.GELU(approximate="tanh"),  # Rust の推論と同じ式
             nn.Linear(d_model, 1),
         )
         # 初期状態では補正 0 付近から開始して学習を安定化
@@ -407,6 +412,7 @@ def save_etbin(
         "n_heads": n_heads,
         "n_layers": len(enc_layers),
         "d_ff": d_ff,
+        "dyn_dim": ENTITY_DYN_DIM,
         "a": float(net.a.item()),
         "c": float(net.c.item()),
         "has_policy": bool(include_policy),
@@ -527,11 +533,20 @@ def _fill_board_card_dyn(dst: np.ndarray, bc: dict[str, Any]) -> None:
         ev = int(bc.get("e", 0))
         dst[4] = 1.0 if ev == 1 else 0.0
         dst[5] = 1.0 if ev == 2 else 0.0
-        dst[18] = float(bc.get("xa", 0))
-        dst[19] = 1.0 if bc.get("ca") else 0.0
+        # td.rs の write_board_card: "ma" は攻撃できる回数（1 なら書かない）、"na" は攻撃できない（entitynet.rs と同じく回数 − 1）
+        dst[18] = float(bc.get("ma", 1)) - 1.0
+        dst[19] = 1.0 if bc.get("na") else 0.0
     else:
         dst[7] = float(bc.get("cd", 0)) / 3.0
         dst[8] = float(bc.get("sg", 0)) / 3.0
+    # td.rs の write_board_card（2026-12-11 に足した項目。entitynet.rs・valuenet.rs の board_state_features と同じ値）
+    dst[20] = 1.0 if bc.get("sl") else 0.0
+    dst[21] = 1.0 if bc.get("ll") else 0.0
+    dst[22] = 1.0 if bc.get("cr") else 0.0
+    dst[23] = 1.0 if bc.get("nx") else 0.0
+    dst[24] = float(bc.get("ev", 0)) / 3.0
+    dst[25] = float(bc.get("cy", 0)) / 3.0
+    dst[26] = float(bc.get("uo", 0)) / 3.0
     for kw in bc.get("k", ()):
         idx = KW_INDEX.get(kw)
         if idx is not None:
@@ -645,6 +660,8 @@ def load_entity_data(
                         pos = 1
 
                         has_board_detail = "b" in x and x["b"] is not None
+                        # "h"（実際の手札の並び）があれば手札トークンはそれから作る（推論・Policy の指し先と同じ並び）
+                        has_hand_detail = "h" in x and x["h"] is not None
                         hand_boosts: dict[int, float] = {}
                         xs = x["x"]
                         vs = x["v"]
@@ -695,7 +712,26 @@ def load_entity_data(
                                     t_mask[pos] = 1
                                     pos += 1
 
-                        # 手札・クレスト・公開手札（＋'b'が無い場合の盤面）を投入
+                        # 手札を実際の並びで投入（語彙に無いカードも PAD=0 のトークンにする。entitynet.rs と同じ）
+                        if has_hand_detail:
+                            for hc in x["h"]:
+                                if pos >= MAX_TOKENS:
+                                    break
+                                c_ids[pos] = vocab_to_id.get(str(hc.get("c", "")), 0)
+                                z_ids[pos] = ZONE_MY_HAND
+                                boost = min(float(hc.get("bo", 0)), 10.0) / 5.0
+                                if boost != 0.0:
+                                    d_feat[pos, 6] = np.float16(boost)
+                                # td.rs の write_hand（2026-12-11 に足した項目。entitynet.rs の手札トークンと同じ値）
+                                d_feat[pos, 21] = np.float16(1.0 if hc.get("ll") else 0.0)
+                                d_feat[pos, 27] = np.float16(float(hc.get("cm", 0)) / 5.0)
+                                d_feat[pos, 28] = np.float16(float(hc.get("am", 0)) / 5.0)
+                                d_feat[pos, 29] = np.float16(float(hc.get("dm", 0)) / 5.0)
+                                d_feat[pos, 30] = np.float16(float(hc.get("gv", 0)) / 5.0)
+                                t_mask[pos] = 1
+                                pos += 1
+
+                        # 手札（'h'が無い場合）・クレスト・公開手札（＋'b'が無い場合の盤面）を投入
                         for idx_raw, val_raw in zip(xs, vs):
                             if idx_raw >= scalar_base or pos >= MAX_TOKENS:
                                 continue
@@ -703,7 +739,7 @@ def load_entity_data(
                             k_i = idx_raw % vocab_len
                             cnt = max(1, int(round(float(val_raw))))
                             tok_zone = 0
-                            if z_i == z_my_hand:
+                            if z_i == z_my_hand and not has_hand_detail:
                                 tok_zone = ZONE_MY_HAND
                             elif z_i == z_my_crest:
                                 tok_zone = ZONE_MY_CREST
@@ -745,7 +781,8 @@ def load_entity_data(
                         pm = np.zeros(MAX_POLICY_ACTIONS, dtype=np.uint8)
                         p_tgt = -1
                         pol = x.get("p")
-                        if isinstance(pol, dict):
+                        # 指し先は実際の場・手札の並びの位置なので、"b" と "h" が無い局面（並びが揃わない）では Policy を学ばない
+                        if isinstance(pol, dict) and has_board_detail and has_hand_detail:
                             acts = pol.get("a") or []
                             ci = int(pol.get("c", -1))
                             if 0 <= ci < len(acts) and ci < MAX_POLICY_ACTIONS and len(acts) >= 2:
@@ -1026,7 +1063,8 @@ def main() -> int:
         optimizer, T_max=steps_per_epoch * args.epochs, eta_min=0.0
     )
 
-    v0 = predict_all_entity(net, d, device, use_amp=use_amp)
+    # 予測（TD 目標・確かめ用の損失のもと）は bf16 にしない（精度が 3 桁ほどに落ちる）。AMP は学習の順伝播・逆伝播だけ
+    v0 = predict_all_entity(net, d, device, use_amp=False)
     report("学習前", d, v0, lambda_returns(d, v0, args.lam))
     best_loss = holdout_loss(d, v0, {0, 2})
     best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
@@ -1034,7 +1072,7 @@ def main() -> int:
 
     for epoch in range(args.epochs):
         ep_t0 = time.perf_counter()
-        v_cur = v0 if epoch == 0 else predict_all_entity(net, d, device, use_amp=use_amp)
+        v_cur = v0 if epoch == 0 else predict_all_entity(net, d, device, use_amp=False)
         targets = lambda_returns(d, v_cur, args.lam)
         perm = rng.permutation(train_idx)
 
@@ -1114,7 +1152,7 @@ def main() -> int:
                 net.a.clamp_(min=0.005)
             loss_sum_t += bce.detach().sum(dtype=torch.float64)
 
-        v_ep = predict_all_entity(net, d, device, use_amp=use_amp)
+        v_ep = predict_all_entity(net, d, device, use_amp=False)
         ep_sec = time.perf_counter() - ep_t0
         cur_lr = optimizer.param_groups[0]["lr"]
         pol_str = (

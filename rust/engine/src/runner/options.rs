@@ -3,7 +3,9 @@
 //! TypeScript 版と同じく、`"valueNet"` に学習した評価の補正のファイルを渡すと、重みをそのモデルの出発点にして補正を足す
 //! （scripts/valueNetOption.ts）。TypeScript 版とともに消した実験用の項目（exhaustive 等）は、既定の値のときだけ受け付ける。
 
+use super::deck_compare::load_deck;
 use crate::ai::aidata::{weights_from, AI_DATA_JSON};
+use crate::ai::determinize::{OppDeckPrior, PriorDeck};
 use crate::ai::entitynet::{EntityNet, ETBIN_MAGIC};
 use crate::ai::rhino::{rhino_pass_lethal, rhino_search_options, RHINO_POTENTIAL};
 use crate::ai::search::{
@@ -121,6 +123,80 @@ fn flag(k: &str, v: &Json) -> Result<bool, String> {
     }
 }
 
+/// `"inferOppDeck"`: 相手のデッキの候補（OppDeckPrior）。null・false なら使わない。
+/// 文字列ならデッキ（デフォルトデッキの名前かデッキのテキストファイル）をカンマで並べたもので、重みはすべて 1。
+/// オブジェクトなら `{"decks": "a.txt,b.txt" または配列, "weights": [数…]（省けばすべて 1）, "eps": 0.05}`
+fn opp_deck_prior(v: &Json) -> Result<Option<Arc<OppDeckPrior>>, String> {
+    let k = "inferOppDeck";
+    let names = |x: &Json| -> Result<Vec<String>, String> {
+        match x {
+            Json::Str(s) => Ok(s
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()),
+            Json::Arr(xs) => xs
+                .iter()
+                .map(|x| match x {
+                    Json::Str(s) => Ok(s.clone()),
+                    _ => Err(format!("\"{k}.decks\" はデッキの名前の配列")),
+                })
+                .collect(),
+            _ => Err(format!(
+                "\"{k}.decks\" はデッキの名前（カンマ区切り）か配列"
+            )),
+        }
+    };
+    let (decks, weights, eps) = match v {
+        Json::Null | Json::Bool(false) => return Ok(None),
+        Json::Str(_) => (names(v)?, None, 0.05),
+        Json::Obj(_) => (
+            names(
+                v.get("decks")
+                    .ok_or(format!("\"{k}\" に \"decks\" が要ります"))?,
+            )?,
+            match v.get("weights") {
+                None => None,
+                Some(Json::Arr(xs)) => Some(
+                    xs.iter()
+                        .map(|x| number("inferOppDeck.weights", x))
+                        .collect::<Result<Vec<f64>, String>>()?,
+                ),
+                Some(_) => return Err(format!("\"{k}.weights\" は数の配列")),
+            },
+            match v.get("eps") {
+                None => 0.05,
+                Some(x) => number("inferOppDeck.eps", x)?,
+            },
+        ),
+        _ => {
+            return Err(format!(
+                "\"{k}\" はデッキの名前（カンマ区切り）かオブジェクト"
+            ))
+        }
+    };
+    if decks.is_empty() {
+        return Err(format!("\"{k}\" のデッキが空です"));
+    }
+    if weights.as_ref().is_some_and(|w| w.len() != decks.len()) {
+        return Err(format!("\"{k}.weights\" の数がデッキの数と違います"));
+    }
+    if !(0.0..=1.0).contains(&eps) {
+        return Err(format!("\"{k}.eps\" は 0 以上 1 以下: {eps}"));
+    }
+    let decks = decks
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let d = load_deck(name)?;
+            let w = weights.as_ref().map_or(1.0, |w| w[i]);
+            Ok(PriorDeck::new(&d.name, &d.cards, w))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(Some(Arc::new(OppDeckPrior { decks, eps })))
+}
+
 /// raw の項目で base を上書きした探索 AI の設定（`{ ...base, ...raw }`）。skip の項目は呼び出し側で扱う。
 /// model は raw の `"extraEval"` が関数（学習した補正）のときの中身
 pub fn search_options(
@@ -167,6 +243,7 @@ pub fn search_options(
             "reusePlan" => o.reuse_plan = flag(k, v)?,
             "peekOppHand" => o.peek_opp_hand = flag(k, v)?,
             "beliefOppHand" => o.belief_opp_hand = flag(k, v)?,
+            "inferOppDeck" => o.infer_opp_deck = opp_deck_prior(v)?,
             "mcts" => {
                 o.mcts = match v {
                     Json::Null => None,

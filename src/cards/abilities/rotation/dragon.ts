@@ -191,7 +191,8 @@ export const DRAGON_ROT: Record<string, CardAbilities> = {
   [id("波揺花・ユウベ")]: {
     abilities: [
       fanfare(summon("大海のオルカ")),
-      onEvolve(choose(handCards()), discard(slot()), crest("波揺花・ユウベ")),
+      // 能力調整（2026-11-26）: PP最大値の+1を追加
+      onEvolve(choose(handCards()), discard(slot()), addMaxPp(1), crest("波揺花・ユウベ")),
     ],
   },
 
@@ -420,7 +421,8 @@ export const DRAGON_ROT: Record<string, CardAbilities> = {
   },
   [id("天喰の強奪犯")]: {
     // PP最大値の+1は、証拠・アミュレットを捨てたかによらず働く
-    abilities: [fanfare(...DISCARD_EVIDENCE, addMaxPp(1)), onEvolve(choose(oppFollowers()), damage(slot(), 3))],
+    // 能力調整（2026-11-26）: 3/3 → 4/4（カードデータ）、【進化時】のダメージ 3 → 4
+    abilities: [fanfare(...DISCARD_EVIDENCE, addMaxPp(1)), onEvolve(choose(oppFollowers()), damage(slot(), 4))],
   },
   [id("ドラゴニックフィアー・ギルヴァ")]: {
     // X はファンファーレが働いたときの値

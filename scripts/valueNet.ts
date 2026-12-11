@@ -87,6 +87,34 @@ export const VALUE_SCALARS = [
   "oppFaith",
   "myCosts",
   "oppCosts",
+  // それまで評価が見ていなかった状態（2026-12-11。valuenet.rs の state_scalars。自己対戦の "x" に Rust が書く）
+  "myMaxHp",
+  "oppMaxHp",
+  "myCombo",
+  "myDeckBuffAtk",
+  "myDeckBuffDef",
+  "myHandCostCut",
+  "myHandBuffAtk",
+  "myHandBuffDef",
+  "myHandGauge",
+  "myEvidence",
+  "oppEvidence",
+  "mySilenced",
+  "oppSilenced",
+  "myNoAttack",
+  "oppNoAttack",
+  "myDamageCap",
+  "oppDamageCap",
+  "myDamageCapTo",
+  "oppDamageCapTo",
+  "myDamagePlus",
+  "oppDamagePlus",
+  // 相手の伏せた手札・山札に公開された変更の合計（公開された変更の記録 PublicMod から作る。2026-12-11）
+  "oppHandBuffAtk",
+  "oppHandBuffDef",
+  "oppHandCostCut",
+  "oppDeckBuffAtk",
+  "oppDeckBuffDef",
 ] as const;
 
 /**
@@ -113,6 +141,14 @@ export const BOARD_FEATURES = [
   "cannotAttack",
   "countdown",
   "sigils",
+  // それまで見ていなかった状態（2026-12-11。valuenet.rs の board_state_features）
+  "silenced",
+  "lostLastWords",
+  "crystal",
+  "noAttack",
+  "evidence",
+  "cycle",
+  "usedOptions",
 ] as const;
 
 /**
@@ -135,10 +171,19 @@ export interface BoardCard {
   na?: 1;
   /** カードが覚えている X の値 */
   x?: number;
-  /** アミュレットだけ: カウントダウン、土の印の数 */
+  /** アミュレットだけ: カウントダウン、土の印の数、証拠の数、結晶 */
   cd?: number;
   sg?: number;
-  /** キーワード（ターン中だけのものも込み、付いた順） */
+  ev?: number;
+  cr?: 1;
+  /** 能力すべてを失った、【ラストワード】を失った、（フォロワーだけ）ずっと攻撃できない */
+  sl?: 1;
+  ll?: 1;
+  nx?: 1;
+  /** 「順に1つ」の次の番号、「働いていないランダム1つ」で働いた数 */
+  cy?: number;
+  uo?: number;
+  /** キーワード（ターン中だけ・相手のターン終了までのものも込み、付いた順。相手のターン終了までのものは 2026-12-11 から） */
   k?: string[];
   /** 付与された能力（src/engine/dsl.ts の Ability の JSON） */
   g?: unknown[];
@@ -450,6 +495,13 @@ export function boardCardInput(b: CompiledBoard, c: BoardCard): SparseInput {
     f[17] = (c.cd ?? 0) / 3;
     f[18] = (c.sg ?? 0) / 3;
   }
+  f[19] = c.sl ? 1 : 0;
+  f[20] = c.ll ? 1 : 0;
+  f[21] = c.cr ? 1 : 0;
+  f[22] = c.nx ? 1 : 0;
+  f[23] = (c.ev ?? 0) / 3;
+  f[24] = (c.cy ?? 0) / 3;
+  f[25] = (c.uo ?? 0) / 3;
   for (const name of c.k ?? []) {
     const j = (BOARD_FEATURES as readonly string[]).indexOf(name);
     if (j >= 0) f[j] = 1;

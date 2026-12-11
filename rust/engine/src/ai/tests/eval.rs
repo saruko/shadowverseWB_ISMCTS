@@ -280,6 +280,48 @@ fn last_words_summon_counts_summoned_followers() {
 }
 
 #[test]
+fn ability_loss_drops_last_words() {
+    // 能力すべてか【ラストワード】を失ったミミ・ボーンガールのラストワードは数えない（2026-12-11）。
+    // 凍結した物差し用の重み（without_ability_loss）は、失っていても前と同じに数える
+    let mut s = new_game(deck_at(0), deck_at(1), 3);
+    let p = s.active;
+    let sw = search_weights();
+    let w0 = with(&sw, |w| {
+        w.last_words = 0.0;
+        w.last_words_summon = 0.0;
+    });
+    let w1 = with(&sw, |w| {
+        w.last_words = 1.0;
+        w.last_words_summon = 0.5;
+    });
+    let (old0, old1) = (
+        w0.clone().without_ability_loss(),
+        w1.clone().without_ability_loss(),
+    );
+    let diff = |s: &GameState, a: &EvalWeights, b: &EvalWeights| {
+        evaluate_with(s, p, a) - evaluate_with(s, p, b)
+    };
+    let skeleton = sw.w.attack + sw.w.defense + sw.w.follower_base;
+    let full = 2.0 * sw.w.opp_hp + 2.0 * skeleton * 0.5;
+    let mimi = board_card(&mut s, "番犬の右腕・ミミ");
+    let girl = board_card(&mut s, "ボーンガール");
+    s.players[p].board.make_mut().extend([mimi, girl]);
+    assert_close(diff(&s, &w1, &w0), full);
+    for silence in [true, false] {
+        let mut t = s.clone();
+        for c in t.players[p].board.make_mut().iter_mut() {
+            if silence {
+                c.ext.silenced = true;
+            } else {
+                c.ext.lost_last_words = true;
+            }
+        }
+        assert_close(diff(&t, &w1, &w0), 0.0);
+        assert_close(diff(&t, &old1, &old0), full);
+    }
+}
+
+#[test]
 fn expiring_extra_pp_only_at_second_player_turn_5() {
     // 後攻の 5 ターン目を終える局面だけ、残っているエクストラPP の価値を引く
     let mut s = new_game(deck_at(0), deck_at(1), 3);

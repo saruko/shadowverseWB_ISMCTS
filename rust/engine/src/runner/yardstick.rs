@@ -49,16 +49,16 @@ pub const VERSION: u32 = 3;
 pub const FINGERPRINT: &str = "efc7e5ba";
 
 /// 強い相手の物差しの版
-pub const STRONG_VERSION: u32 = 3;
+pub const STRONG_VERSION: u32 = 2;
 
 /// 強い相手どうしの決まった試合の手順のハッシュ
-pub const STRONG_FINGERPRINT: &str = "b28b42a1";
+pub const STRONG_FINGERPRINT: &str = "8492c675";
 
-/// 凍結 bot の物差しの版
-pub const BOT_VERSION: u32 = 1;
+/// 凍結 bot の物差しの版（2: 2026-11-26 の能力調整（6 枚）で相手の手が変わった。デッキ・重みは 1 と同じ。2026-12-11）
+pub const BOT_VERSION: u32 = 2;
 
-/// 凍結 bot どうしの決まった試合の手順のハッシュ
-pub const BOT_FINGERPRINT: &str = "1cc64184";
+/// 凍結 bot どうしの決まった試合の手順のハッシュ（版 1 は 1cc64184）
+pub const BOT_FINGERPRINT: &str = "df235da4";
 
 /// 凍結 bot の重み（2026-12-05 の DEFAULT_WEIGHTS と data/ai-weights.json を書き写したもの）
 const BOT_WEIGHTS: &str = include_str!("../../yardstick/bot-1-weights.json");
@@ -111,6 +111,8 @@ pub fn reference_options() -> SearchOptions {
         opp_hand_common: false,
         peek_opp_hand: false,
         belief_opp_hand: false,
+        keep_opp_public: false,
+        infer_opp_deck: None,
         mcts: None,
         opp_fuse: false,
         danger_rescore: 0,
@@ -134,11 +136,13 @@ pub fn strong_net_path() -> String {
     format!("{}/yardstick/strong-1-net.json", env!("CARGO_MANIFEST_DIR"))
 }
 
+/// 補正の計算は f32 化（2026-12-11）より前の f64 のまま（load_exact）。f32 化で相手の手が変わったので書き写して戻した
 fn strong_net() -> Arc<ValueNet> {
     static NET: OnceLock<Arc<ValueNet>> = OnceLock::new();
     NET.get_or_init(|| {
         Arc::new(
-            ValueNet::load(&strong_net_path()).unwrap_or_else(|e| panic!("強い相手の補正: {e}")),
+            ValueNet::load_exact(&strong_net_path())
+                .unwrap_or_else(|e| panic!("強い相手の補正: {e}")),
         )
     })
     .clone()
@@ -193,6 +197,8 @@ pub fn strong_reference_options() -> SearchOptions {
         opp_hand_common: true,
         peek_opp_hand: false,
         belief_opp_hand: false,
+        keep_opp_public: false,
+        infer_opp_deck: None,
         mcts: None,
         opp_fuse: false,
         danger_rescore: 0,
@@ -232,7 +238,14 @@ impl Agent for FrozenBot {
         let i = match self.weights.iter().position(|(c, _)| *c == cls) {
             Some(i) => i,
             None => {
-                self.weights.push((cls, EvalWeights::new(bot_weights(cls))));
+                // 能力を失ったカードの数え方と、相手の公開された変更の当て直しは 2026-12-11 に足したが、
+                // 凍結した bot は前のまま（デッキに能力を失わせるカード・スペルブーストがあり、手が変わりうる）
+                self.weights.push((
+                    cls,
+                    EvalWeights::new(bot_weights(cls))
+                        .without_ability_loss()
+                        .without_public_info(),
+                ));
                 self.weights.len() - 1
             }
         };
@@ -245,10 +258,8 @@ fn bot_decks() -> Vec<&'static Deck> {
     static DECKS: OnceLock<Vec<&'static Deck>> = OnceLock::new();
     DECKS
         .get_or_init(|| {
-            let dir = format!(
-                "{}/yardstick/bot-{BOT_VERSION}-decks",
-                env!("CARGO_MANIFEST_DIR")
-            );
+            // 版 2（能力調整で上げた）もデッキは版 1 と同じ
+            let dir = format!("{}/yardstick/bot-1-decks", env!("CARGO_MANIFEST_DIR"));
             let mut files: Vec<String> = std::fs::read_dir(&dir)
                 .unwrap_or_else(|e| panic!("{dir} を読めません: {e}"))
                 .filter_map(|e| e.ok())

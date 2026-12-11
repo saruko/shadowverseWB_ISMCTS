@@ -68,8 +68,8 @@ use crate::data::{data, CardIdx, Deck};
 use crate::game::{acting_player, apply_action, create_game, legal_actions, resolve_turn_end};
 use crate::jsnum::{js_num, round_precision};
 use crate::state::{
-    next_random, opponent, Action, Evolve, GameState, Iid, OnBoard, Phase, PlayerIndex, EP, MAX_PP,
-    SEP,
+    hand_cost, next_random, opponent, Action, Evolve, GameState, Iid, OnBoard, Phase, PlayerIndex,
+    EP, MAX_PP, SEP,
 };
 use crate::state_json::ability_json_text;
 use std::io::Write;
@@ -177,7 +177,7 @@ struct Summary {
     groups: usize,
 }
 
-/// 局面 1 つ（{"ph":…,"s":…,"x":[…],"v":[…]}、ランダムに打った局面は "ex":1、board なら場のカードの属性 "b" も）。
+/// 局面 1 つ（{"ph":…,"s":…,"x":[…],"v":[…]}、ランダムに打った局面は "ex":1、board なら場のカードの属性 "b" と手札の並び "h" も）。
 /// ph は 0: ターン末、1: 自分のターンの最初、2: 探索が相手のターンを読んだ後の想像の局面（--imagined）
 fn write_sample(
     out: &mut String,
@@ -218,6 +218,7 @@ fn write_sample(
     }
     if board {
         write_board(out, s, p);
+        write_hand(out, s, p);
     }
     if m.check {
         out.push_str(&format!(
@@ -289,6 +290,42 @@ fn write_board(out: &mut String, s: &GameState, p: PlayerIndex) {
     out.push(']');
 }
 
+/// p の手札（,"h":[{"c":ID,"bo":スペルブースト,"cm":コストの下がり,"am"・"dm":バフ,"gv":奥義ゲージ,"ll":1},…]、実際の手札の並び。
+/// 同じカードもまとめない。0 の項目は書かない）。
+/// Entity Transformer の手札トークンの並びを、推論（entitynet.rs の encode_forward）と
+/// Policy の行動の指し先（encode_action_pointer）に揃えるため（scripts/entity_transformer.py が読む）
+fn write_hand(out: &mut String, s: &GameState, p: PlayerIndex) {
+    out.push_str(",\"h\":[");
+    for (i, h) in s.players[p].hand.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let cd = &data().cards[h.card as usize];
+        out.push_str(&format!(
+            "{{\"c\":{}",
+            serde_json::to_string(&cd.id).expect("ID")
+        ));
+        if h.boosts != 0 {
+            out.push_str(&format!(",\"bo\":{}", h.boosts));
+        }
+        // コストの変化（元のコスト − 今のコスト）・バフ・奥義ゲージ・【ラストワード】を失った（0 なら書かない。2026-12-11）
+        let cut = cd.cost - hand_cost(h);
+        for (key, v) in [
+            ("cm", cut),
+            ("am", h.attack_mod),
+            ("dm", h.defense_mod),
+            ("gv", h.ext.gauge_evolves),
+            ("ll", h.ext.lost_last_words as i32),
+        ] {
+            if v != 0 {
+                out.push_str(&format!(",\"{key}\":{v}"));
+            }
+        }
+        out.push('}');
+    }
+    out.push(']');
+}
+
 /// 場のカード 1 枚。既定の値の項目は書かない
 fn write_board_card(out: &mut String, c: &OnBoard) {
     let cd = &data().cards[c.card as usize];
@@ -325,8 +362,31 @@ fn write_board_card(out: &mut String, c: &OnBoard) {
         if let Some(n) = c.sigils {
             out.push_str(&format!(",\"sg\":{n}"));
         }
+        if let Some(n) = c.evidence {
+            out.push_str(&format!(",\"ev\":{n}"));
+        }
+        if c.ext.crystal {
+            out.push_str(",\"cr\":1");
+        }
     }
-    let kw = c.keywords.with(c.temp_keywords);
+    // それまで書いていなかった状態（2026-12-11。valuenet.rs の board_state_features）
+    if c.ext.silenced {
+        out.push_str(",\"sl\":1");
+    }
+    if c.ext.lost_last_words {
+        out.push_str(",\"ll\":1");
+    }
+    if c.is_follower && c.ext.no_attack {
+        out.push_str(",\"nx\":1");
+    }
+    if c.ext.cycle != 0 {
+        out.push_str(&format!(",\"cy\":{}", c.ext.cycle));
+    }
+    if c.ext.used_options != 0 {
+        out.push_str(&format!(",\"uo\":{}", c.ext.used_options.count_ones()));
+    }
+    // 相手のターン終了まで持つキーワードも書く（推論の has_keyword と同じ。2026-12-11 までは書いていなかった）
+    let kw = c.keywords.with(c.temp_keywords).with(c.ext.timed_keywords);
     if !kw.is_empty() {
         out.push_str(&format!(
             ",\"k\":{}",
@@ -1412,5 +1472,83 @@ mod tests {
         assert_eq!(board_json(&s, 0), serde_json::json!([mine, theirs]));
         // 相手から見ると並びが入れ替わる
         assert_eq!(board_json(&s, 1), serde_json::json!([theirs, mine]));
+    }
+
+    #[test]
+    fn hand_order_matches_action_pointer() {
+        // "h" は同じカードもまとめず実際の手札の並びで書き、Policy の指し先（encode_action_pointer）と同じ位置になる
+        let decks = compare_decks();
+        let mut s = create_game([&decks[0].cards, &decks[1].cards], 1);
+        s.players[0].hand.make_mut().clear();
+        s.players[0].board.make_mut().clear();
+        s.players[1].board.make_mut().clear();
+        let waltz = card_named("サイレントスナイパー・ワルツ");
+        let garden = card_named("繚乱の庭");
+        let mut boosted = s.new_hand_card(waltz, None);
+        boosted.boosts = 2;
+        for h in [
+            s.new_hand_card(waltz, None),
+            s.new_hand_card(garden, None),
+            boosted,
+        ] {
+            s.players[0].hand.make_mut().push(h);
+        }
+        let b = s.new_board_card(garden, None);
+        s.players[1].board.make_mut().push(b);
+
+        let mut out = String::from("{\"z\":0");
+        write_hand(&mut out, &s, 0);
+        out.push('}');
+        let v: serde_json::Value = serde_json::from_str(&out).expect("JSON");
+        assert_eq!(
+            v["h"],
+            serde_json::json!([
+                {"c": "10123120"},
+                {"c": "10011210"},
+                {"c": "10123120", "bo": 2}
+            ])
+        );
+        // トークンは Global・自分の場（0 枚）・相手の場（1 枚）・手札の順なので、手札の k 枚目は 2 + k
+        for (k, h) in s.players[0].hand.iter().enumerate() {
+            let (t, src, _) = encode_action_pointer(&s, 0, &Action::Play(h.iid)).expect("指し先");
+            assert_eq!((t, src as usize), (1, 2 + k));
+        }
+    }
+
+    #[test]
+    fn writes_hidden_state() {
+        // 2026-12-11 に足した項目: 場のカードの能力を失った・ずっと攻撃できない・相手のターン終了までのキーワード、
+        // 手札のコストの変化とバフ（学習側は scripts/valueNet.ts の boardCardInput・entity_transformer.py が読む）
+        let decks = compare_decks();
+        let mut s = create_game([&decks[0].cards, &decks[1].cards], 1);
+        let waltz = card_named("サイレントスナイパー・ワルツ");
+        let mut b = s.new_board_card(waltz, None);
+        assert!(b.is_follower);
+        b.ext.silenced = true;
+        b.ext.no_attack = true;
+        b.ext.timed_keywords = crate::data::WARD;
+        let mut out = String::new();
+        write_board_card(&mut out, &b);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("JSON");
+        assert_eq!((v["sl"].clone(), v["nx"].clone()), (1.into(), 1.into()));
+        assert!(v["k"]
+            .as_array()
+            .expect("キーワード")
+            .contains(&"ward".into()));
+
+        let mut h = s.new_hand_card(waltz, None);
+        assert!(data().cards[waltz as usize].cost >= 1);
+        h.cost_mod = -1;
+        h.attack_mod = 2;
+        s.players[0].hand.make_mut().clear();
+        s.players[0].hand.make_mut().push(h);
+        let mut out = String::from("{\"z\":0");
+        write_hand(&mut out, &s, 0);
+        out.push('}');
+        let v: serde_json::Value = serde_json::from_str(&out).expect("JSON");
+        assert_eq!(
+            v["h"],
+            serde_json::json!([{"c": "10123120", "cm": 1, "am": 2}])
+        );
     }
 }

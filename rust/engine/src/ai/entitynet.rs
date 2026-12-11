@@ -5,7 +5,9 @@
 //! - 静的カード属性は Python 書き出し時に `card_emb + static_proj(static_table)` へ事前合成済み。
 //! - Value Head（`eval`）と Pointer Policy Head（`score_actions`）の両方に対応する。
 
-use super::valuenet::{f16_to_f32, ValuePhase, SCALARS};
+use super::valuenet::{
+    board_state_features, f16_to_f32, state_scalars, ValuePhase, N_STATE_SCALARS, SCALARS,
+};
 use crate::data::{data, Kw, AMBUSH, BANE, BARRIER, KEYWORD_NAMES, WARD};
 use crate::state::*;
 use std::cell::RefCell;
@@ -23,7 +25,10 @@ const ZONE_MY_DECK_SUM: usize = 8;
 const ZONE_MY_GRAVE_SUM: usize = 9;
 const ZONE_OPP_GRAVE_SUM: usize = 10;
 const NUM_TOKEN_ZONES: usize = 11;
-const ENTITY_DYN_DIM: usize = 20;
+/// トークンの数値の特徴の数（この並びの先頭 dyn_dim 個をモデルが使う。20 個までは 2026-12-11 より前のモデル）
+const ENTITY_DYN_DIM: usize = 31;
+/// meta に dyn_dim の無い（2026-12-11 より前の）モデルの特徴の数
+const LEGACY_DYN_DIM: usize = 20;
 const MAX_TOKENS: usize = 35;
 const NUM_ACTION_TYPES: usize = 8;
 
@@ -45,6 +50,13 @@ struct EtBinMeta {
     policy_d_head: usize,
     #[serde(rename = "baseWeights", default)]
     pub base_weights: serde_json::Map<String, serde_json::Value>,
+    /// トークンの数値の特徴の数（無ければ LEGACY_DYN_DIM）
+    #[serde(default = "legacy_dyn_dim")]
+    dyn_dim: usize,
+}
+
+fn legacy_dyn_dim() -> usize {
+    LEGACY_DYN_DIM
 }
 
 struct EncoderLayer {
@@ -83,10 +95,11 @@ pub struct EntityNet {
     d_model: usize,
     n_heads: usize,
     d_ff: usize,
-    card_emb: Vec<f32>,  // [(vocab+1), d]（静的属性合成済み）
-    zone_emb: Vec<f32>,  // [NUM_TOKEN_ZONES, d]
-    dyn_w: Vec<f32>,     // [d, ENTITY_DYN_DIM]
-    dyn_b: Vec<f32>,     // [d]
+    card_emb: Vec<f32>, // [(vocab+1), d]（静的属性合成済み）
+    zone_emb: Vec<f32>, // [NUM_TOKEN_ZONES, d]
+    dyn_w: Vec<f32>,    // [d, dyn_dim]
+    dyn_b: Vec<f32>,    // [d]
+    dyn_dim: usize,
     global_w: Vec<f32>,  // [d, n_scalars]
     global_b: Vec<f32>,  // [d]
     in_norm_w: Vec<f32>, // [d]
@@ -150,17 +163,29 @@ fn read_vec(cursor: &mut &[u8], count: usize, dtype: u8) -> Result<Vec<f32>, Str
 
 #[inline]
 fn gelu(x: f32) -> f32 {
-    // PyTorch の標準 GELU（erf 版）に近い高精度近似（誤差 < 1e-4）
+    // tanh 近似の GELU（学習側 scripts/entity_transformer.py も approximate="tanh" で同じ式）
     0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh())
 }
 
+/// 内積。8 本の足し込みに分けて、コンパイラが SIMD にまとめられる形にする
+/// （分け方は固定なので、CPU によらず同じ結果になる。FMA や実行時の命令の切り替えは使わない）
 #[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = 0.0f32;
-    for (&x, &y) in a.iter().zip(b) {
-        acc += x * y;
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut acc = [0.0f32; 8];
+    let mut ca = a.chunks_exact(8);
+    let mut cb = b.chunks_exact(8);
+    for (x, y) in (&mut ca).zip(&mut cb) {
+        for ((s, &xv), &yv) in acc.iter_mut().zip(x).zip(y) {
+            *s += xv * yv;
+        }
     }
-    acc
+    let mut tail = 0.0f32;
+    for (&x, &y) in ca.remainder().iter().zip(cb.remainder()) {
+        tail += x * y;
+    }
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + tail
 }
 
 /// y[out_dim] = W[out_dim, in_dim] @ x[in_dim] + bias[out_dim]
@@ -223,6 +248,9 @@ impl EntityNet {
         if d == 0 || meta.n_heads == 0 || !d.is_multiple_of(meta.n_heads) {
             return Err("ETBIN の d_model / n_heads が不正です".into());
         }
+        if !(LEGACY_DYN_DIM..=ENTITY_DYN_DIM).contains(&meta.dyn_dim) {
+            return Err(format!("ETBIN の dyn_dim が不正です: {}", meta.dyn_dim));
+        }
 
         let mut scalar_slot = [None; SCALARS.len()];
         let mut j = 0;
@@ -242,7 +270,7 @@ impl EntityNet {
         let mut cur = &bytes[payload_start..];
         let card_emb = read_vec(&mut cur, vocab_plus * d, dtype)?;
         let zone_emb = read_vec(&mut cur, NUM_TOKEN_ZONES * d, dtype)?;
-        let dyn_w = read_vec(&mut cur, d * ENTITY_DYN_DIM, dtype)?;
+        let dyn_w = read_vec(&mut cur, d * meta.dyn_dim, dtype)?;
         let dyn_b = read_vec(&mut cur, d, dtype)?;
         let global_w = read_vec(&mut cur, d * n_scalars, dtype)?;
         let global_b = read_vec(&mut cur, d, dtype)?;
@@ -320,6 +348,7 @@ impl EntityNet {
             zone_emb,
             dyn_w,
             dyn_b,
+            dyn_dim: meta.dyn_dim,
             global_w,
             global_b,
             in_norm_w,
@@ -372,7 +401,7 @@ impl EntityNet {
         }
         let b = |x: bool| if x { 1.0f32 } else { 0.0f32 };
         let (m, o) = (&sums[0], &sums[1]);
-        let raw_scalars: [f32; SCALARS.len()] = [
+        let head: [f32; SCALARS.len() - N_STATE_SCALARS] = [
             me.leader_hp as f32 / 20.0,
             opp.leader_hp as f32 / 20.0,
             me.max_pp as f32 / 10.0,
@@ -419,8 +448,14 @@ impl EntityNet {
             me.ext.played_costs.count_ones() as f32 / 10.0,
             opp.ext.played_costs.count_ones() as f32 / 10.0,
         ];
+        // それまで見ていなかった状態（valuenet.rs の state_scalars。持たないモデルでは回さない）
+        let tail = if self.scalar_slot[head.len()..].iter().any(Option::is_some) {
+            state_scalars(me, opp).map(|x| x as f32)
+        } else {
+            [0.0f32; N_STATE_SCALARS]
+        };
         let mut sc = [0.0f32; SCALARS.len()];
-        for (j, &xv) in raw_scalars.iter().enumerate() {
+        for (j, &xv) in head.iter().chain(&tail).enumerate() {
             if let Some(slot) = self.scalar_slot[j] {
                 sc[slot] = xv;
             }
@@ -449,7 +484,7 @@ impl EntityNet {
             }
             let off = *l_act * d;
             let dst = &mut x_buf[off..off + d];
-            linear(&self.dyn_w, &self.dyn_b, dyn_f, dst);
+            linear(&self.dyn_w, &self.dyn_b, &dyn_f[..self.dyn_dim], dst);
             let ce = &self.card_emb[cid * d..(cid + 1) * d];
             let ze = &self.zone_emb[zid * d..(zid + 1) * d];
             for ((o, &c), &z) in dst.iter_mut().zip(ce).zip(ze) {
@@ -475,6 +510,8 @@ impl EntityNet {
                     df[7] = c.countdown.unwrap_or(0) as f32 / 3.0;
                     df[8] = c.sigils.unwrap_or(0) as f32 / 3.0;
                 }
+                // 20〜26: それまで見ていなかった状態（能力を失った・結晶・攻撃できない・証拠 等。valuenet.rs と同じ値）
+                df[20..27].copy_from_slice(&board_state_features(c));
                 for (i, slot) in df[9..9 + KEYWORD_NAMES.len()].iter_mut().enumerate() {
                     *slot = b(c.has_keyword(Kw::one(i as u16)));
                 }
@@ -491,6 +528,12 @@ impl EntityNet {
         for h in &me.hand {
             let mut df = [0.0f32; ENTITY_DYN_DIM];
             df[6] = h.boosts.min(10) as f32 / 5.0;
+            // 21: 【ラストワード】を失った、27〜30: コストの変化（下がれば正）・バフ・奥義ゲージ
+            df[21] = b(h.ext.lost_last_words);
+            df[27] = (card(h.card).cost - hand_cost(h)) as f32 / 5.0;
+            df[28] = h.attack_mod as f32 / 5.0;
+            df[29] = h.defense_mod as f32 / 5.0;
+            df[30] = h.ext.gauge_evolves as f32 / 5.0;
             push_token(
                 &mut l_act,
                 &mut buf.x,

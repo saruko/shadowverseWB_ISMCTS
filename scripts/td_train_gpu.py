@@ -853,7 +853,8 @@ def main() -> int:
         else None
     )
 
-    v0 = predict_all(run_model, d, device, gpu_d=gpu_d, use_amp=use_amp)
+    # 予測（TD 目標・確かめ用の損失のもと）は bf16 にしない（精度が 3 桁ほどに落ちる。速くなる分も小さい）。--amp は学習の順伝播・逆伝播だけ
+    v0 = predict_all(run_model, d, device, gpu_d=gpu_d, use_amp=False)
     report("学習前", d, v0, lambda_returns(d, v0, args.lam))
     best_loss = holdout_loss(d, v0, best_on)
     best_epoch = 0
@@ -861,7 +862,7 @@ def main() -> int:
 
     for epoch in range(args.epochs):
         ep_t0 = time.perf_counter()
-        v_cur = v0 if epoch == 0 else predict_all(run_model, d, device, gpu_d=gpu_d, use_amp=use_amp)
+        v_cur = v0 if epoch == 0 else predict_all(run_model, d, device, gpu_d=gpu_d, use_amp=False)
         targets = lambda_returns(d, v_cur, args.lam)
         targets_g = torch.from_numpy(targets).to(device) if gpu_d is not None else None
 
@@ -939,7 +940,7 @@ def main() -> int:
                 loss_sum_t += bce.detach().sum(dtype=torch.float64)
 
         loss_sum = float(loss_sum_t.item())
-        v_ep = predict_all(run_model, d, device, gpu_d=gpu_d, use_amp=use_amp)
+        v_ep = predict_all(run_model, d, device, gpu_d=gpu_d, use_amp=False)
         ep_sec = time.perf_counter() - ep_t0
         cur_lr = optimizer.param_groups[0]["lr"]
         report(

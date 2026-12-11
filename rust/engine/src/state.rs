@@ -313,6 +313,9 @@ pub struct PlayerExt {
     /// 自分がアミュレット・証拠・アミュレットを最後に【アクト】したターン数（0 は無し。「このターン中に…アクトしていたなら」）
     pub acted_amulet_turn: i32,
     pub acted_evidence_turn: i32,
+    /// このバトル中に自分が手札からプレイしたカード（カードの順。相手にも見える）。ルールには影響しない。
+    /// 相手の AI が、こちらのデッキを推定するのに使う（OppDeckPrior、2026-12-11）
+    pub played: Shared<CardIdx>,
 }
 
 impl PlayerExt {
@@ -358,6 +361,76 @@ pub struct PlayerState {
     pub sep_evolved_this_turn: Option<CardIdx>,
     pub mulligan_done: bool,
     pub ext: PlayerExt,
+    /// このプレイヤーの伏せたカード（手札・山札）に公開された変更の記録（PublicMod）。ルールには影響しない。
+    /// 相手の AI の determinize が、引き直したカードに当て直す
+    pub public_mods: Shared<PublicMod>,
+}
+
+/// 伏せたカード（手札・山札）全体に公開された変更。相手に分かるのは「そのときゾーンにあったカードのうち、
+/// 条件に合うものが変わった」ことだけで、どのカードに当たったかは見えない（ユーザー確認 2026-12-11）
+#[derive(Clone, Debug)]
+pub struct PublicMod {
+    /// そのとき持ち主の手札（または山札）にあったカード（昇順）
+    pub iids: Rc<[Iid]>,
+    /// 当たる条件（None は全カード）。値で決まるコストの条件は記録したときに解決した値（DrawHint と同じ）
+    pub cond: Option<DrawHint>,
+    /// 奥義ゲージを使うカードだけに当たる（進化したときの奥義ゲージ）
+    pub uses_gauge: bool,
+    pub op: PublicOp,
+    /// 記録したターン（GameState::turn。ターン終了までの変更はこのターンだけ当てる）
+    pub turn: i32,
+}
+
+/// PublicMod の変更（効果の処理と同じ変え方で手札のカードに当てる）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PublicOp {
+    Buff { attack: i32, defense: i32 },
+    Cost { amount: i32, temp: bool },
+    SetCost { value: i32, temp: bool },
+    Boost(i32),
+    Gauge(i32),
+    Keyword(Kw),
+    LoseLastWords,
+}
+
+impl PublicOp {
+    /// h（手札のカード、または山札のカードの状態）に当てる。temp はターン終了までの変更
+    pub fn apply(self, h: &mut HandCard) {
+        match self {
+            PublicOp::Buff { attack, defense } => {
+                h.attack_mod += attack;
+                h.defense_mod += defense;
+            }
+            PublicOp::Cost { amount, temp } => {
+                if temp {
+                    h.ext.temp_cost_mod += amount;
+                } else {
+                    h.cost_mod += amount;
+                }
+            }
+            PublicOp::SetCost { value, temp } => {
+                if temp {
+                    h.ext.temp_cost_set = Some(value);
+                } else {
+                    h.ext.cost_set = Some(value);
+                    h.cost_mod = 0;
+                    h.ext.temp_cost_mod = 0;
+                    h.ext.temp_cost_set = None;
+                }
+            }
+            PublicOp::Boost(n) => h.boosts += n,
+            PublicOp::Gauge(n) => h.ext.gauge_evolves += n,
+            PublicOp::Keyword(k) => h.keywords = h.keywords.with(k),
+            PublicOp::LoseLastWords => h.ext.lost_last_words = true,
+        }
+    }
+    /// ターン終了までの変更
+    pub fn is_temp(self) -> bool {
+        matches!(
+            self,
+            PublicOp::Cost { temp: true, .. } | PublicOp::SetCost { temp: true, .. }
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -792,6 +865,29 @@ impl GameState {
         if hand_state_changed(&h) {
             self.players[p].deck_kept.push(h);
         }
+    }
+
+    /// p の伏せたゾーンのカード iids 全体への公開された変更を記録する（PublicMod）
+    pub fn log_public(
+        &mut self,
+        p: PlayerIndex,
+        mut iids: Vec<Iid>,
+        cond: Option<DrawHint>,
+        uses_gauge: bool,
+        op: PublicOp,
+    ) {
+        if iids.is_empty() {
+            return;
+        }
+        iids.sort_unstable();
+        let turn = self.turn;
+        self.players[p].public_mods.make_mut().push(PublicMod {
+            iids: iids.into(),
+            cond,
+            uses_gauge,
+            op,
+            turn,
+        });
     }
 
     /// p の山札のカード iid の、手札で付いた状態を取り出す（山札から離れるときに呼ぶ）

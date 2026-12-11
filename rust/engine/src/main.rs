@@ -13,6 +13,8 @@
 //!   svwb human-plan-value --out 結果.jsonl [--m 32] <人間の記録.jsonl>…  人間の手順と AI の手順を同じ局面から打ち比べる（report で集計）
 //!   svwb td selfplay --model m.json --games N [--start S] [--eps 0.1] --out d.jsonl  TD 学習の自己対戦
 //!   svwb yardstick [--opts …] [--games 1000] [--label …] [--record]  固定した相手との勝率（強さの物差し。docs/yardstick.md）
+//!   svwb mine --games N [--decks …] [--shallow …] [--deep …] --out 結果.jsonl  浅い読みと深い読みで最初の手が違う局面を拾う（悪手の候補。runner/mine.rs）
+//!   svwb lethal-bench collect|solve …  全探索を正解にしたリーサルの問題集を集める・解かせる（runner/lethal_bench.rs）
 //!   svwb serve [--opts '<JSON>'] [--net <path>] [--seed <u32>]  常駐思考サーバー（stdin/stdout JSON Lines）
 
 use std::time::Instant;
@@ -158,7 +160,7 @@ fn main() {
         }
         Some(
             cmd @ ("compare" | "rhino-compare" | "deck-compare" | "mulligan-compare" | "td"
-            | "yardstick" | "human-plan-value" | "meta" | "serve"),
+            | "yardstick" | "human-plan-value" | "meta" | "serve" | "mine" | "lethal-bench"),
         ) => {
             let rest = &args[1..];
             let r = match cmd {
@@ -170,6 +172,8 @@ fn main() {
                 "human-plan-value" => runner::human_plan::main(rest),
                 "meta" => runner::meta::main(rest),
                 "serve" => runner::serve::main(rest),
+                "mine" => runner::mine::main(rest),
+                "lethal-bench" => runner::lethal_bench::main(rest),
                 _ => runner::td::main(rest),
             };
             if let Err(e) = r {

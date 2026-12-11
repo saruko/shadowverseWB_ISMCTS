@@ -241,6 +241,74 @@ fn hint_json(h: &DrawHint) -> Json {
     if let Some(e) = h.cost_eq {
         o.push(("costEq", num(e)));
     }
+    // 公開された変更の記録（PublicMod）の条件にも使うので、手札・山札のカードに使う条件を書く（2026-12-11）
+    let ints = |v: &[i32]| Json::Arr(v.iter().map(|&x| num(x)).collect());
+    if let Some(t) = f.not_tribe {
+        o.push(("notTribe", s(&d.tribe_names[t as usize])));
+    }
+    for (k, x) in [
+        ("costMin", f.cost_min),
+        ("originalCostMin", f.original_cost_min),
+        ("originalCostMax", f.original_cost_max),
+        ("originalCostEq", f.original_cost_eq),
+    ] {
+        if let Some(x) = x {
+            o.push((k, num(x)));
+        }
+    }
+    if let Some(v) = &f.cost_in {
+        o.push(("costIn", ints(v)));
+    }
+    if let Some(v) = &f.original_cost_in {
+        o.push(("originalCostIn", ints(v)));
+    }
+    for (k, x) in [
+        ("spellboost", f.spellboost),
+        ("evidence", f.evidence),
+        ("earthSigil", f.earth_sigil),
+    ] {
+        if x {
+            o.push((k, Json::Bool(true)));
+        }
+    }
+    if let Some(k) = f.card_keyword {
+        o.push(("cardKeyword", keywords(k)));
+    }
+    obj(o)
+}
+
+/// 伏せたカードに公開された変更の記録（PublicMod）
+fn public_mod_json(m: &PublicMod) -> Json {
+    let op = match m.op {
+        PublicOp::Buff { attack, defense } => obj(vec![
+            ("kind", s("buff")),
+            ("attack", num(attack)),
+            ("defense", num(defense)),
+        ]),
+        PublicOp::Cost { amount, temp } => obj(vec![
+            ("kind", s("cost")),
+            ("amount", num(amount)),
+            ("temp", Json::Bool(temp)),
+        ]),
+        PublicOp::SetCost { value, temp } => obj(vec![
+            ("kind", s("setCost")),
+            ("value", num(value)),
+            ("temp", Json::Bool(temp)),
+        ]),
+        PublicOp::Boost(n) => obj(vec![("kind", s("boost")), ("amount", num(n))]),
+        PublicOp::Gauge(n) => obj(vec![("kind", s("gauge")), ("amount", num(n))]),
+        PublicOp::Keyword(k) => obj(vec![("kind", s("keyword")), ("keywords", keywords(k))]),
+        PublicOp::LoseLastWords => obj(vec![("kind", s("loseLastWords"))]),
+    };
+    let mut o = vec![
+        ("iids", iids(&m.iids)),
+        ("cond", m.cond.as_ref().map(hint_json).unwrap_or(Json::Null)),
+    ];
+    if m.uses_gauge {
+        o.push(("usesGauge", Json::Bool(true)));
+    }
+    o.push(("op", op));
+    o.push(("turn", num(m.turn)));
     obj(o)
 }
 
@@ -393,6 +461,10 @@ fn player_ext_json(e: &PlayerExt) -> Json {
     if e.acted_evidence_turn != 0 {
         o.push(("actedEvidenceTurn", num(e.acted_evidence_turn)));
     }
+    // 2026-12-11 に足した項目（プレイしたカード）も、あるときだけ書く
+    if !e.played.is_empty() {
+        o.push(("played", cards(&e.played)));
+    }
     obj(o)
 }
 
@@ -484,6 +556,13 @@ fn player_json(p: &PlayerState) -> Json {
     ]);
     if !p.ext.is_default() {
         o.push(("ext", player_ext_json(&p.ext)));
+    }
+    // 伏せたカードに公開された変更の記録（無ければ省く。相手の AI の determinize が当て直す）
+    if !p.public_mods.is_empty() {
+        o.push((
+            "publicMods",
+            Json::Arr(p.public_mods.iter().map(public_mod_json).collect()),
+        ));
     }
     obj(o)
 }
@@ -890,6 +969,42 @@ fn hint_of(v: &Json) -> R<Option<DrawHint>> {
     } else {
         None
     };
+    if let Some(Json::Str(t)) = v.get("notTribe") {
+        let i = d
+            .tribe_names
+            .iter()
+            .position(|n| n == t)
+            .ok_or_else(|| format!("未知のタイプ: {t}"))?;
+        f.not_tribe = Some(i as TribeId);
+    }
+    let opt = |k: &str| -> R<Option<i32>> {
+        match v.get(k) {
+            None => Ok(None),
+            Some(_) => int(v, k).map(Some),
+        }
+    };
+    let ints = |k: &str| -> R<Option<Vec<i32>>> {
+        match v.get(k) {
+            None => Ok(None),
+            Some(_) => array(v, k)?
+                .iter()
+                .map(|x| int_of(k, x).map(|n| n as i32))
+                .collect::<R<Vec<i32>>>()
+                .map(Some),
+        }
+    };
+    f.cost_min = opt("costMin")?;
+    f.original_cost_min = opt("originalCostMin")?;
+    f.original_cost_max = opt("originalCostMax")?;
+    f.original_cost_eq = opt("originalCostEq")?;
+    f.cost_in = ints("costIn")?;
+    f.original_cost_in = ints("originalCostIn")?;
+    f.spellboost = v.get("spellboost").is_some() && boolean(v, "spellboost")?;
+    f.evidence = v.get("evidence").is_some() && boolean(v, "evidence")?;
+    f.earth_sigil = v.get("earthSigil").is_some() && boolean(v, "earthSigil")?;
+    if v.get("cardKeyword").is_some() {
+        f.card_keyword = Some(keywords_of(v, "cardKeyword")?);
+    }
     Ok(Some(DrawHint {
         filter: hint_filter(f),
         cost_eq,
@@ -967,6 +1082,14 @@ fn player_ext_of(e: &Json) -> R<PlayerExt> {
         acted_evidence_turn: match e.get("actedEvidenceTurn") {
             Some(_) => int(e, "actedEvidenceTurn")?,
             None => 0,
+        },
+        played: match e.get("played") {
+            Some(_) => {
+                let mut v = card_list(e, "played")?;
+                v.sort_unstable();
+                v.into()
+            }
+            None => Default::default(),
         },
     })
 }
@@ -1136,6 +1259,46 @@ fn player_of(v: &Json) -> R<PlayerState> {
             None | Some(Json::Null) => PlayerExt::default(),
             Some(e) => player_ext_of(e)?,
         },
+        public_mods: match v.get("publicMods") {
+            None | Some(Json::Null) => Shared::default(),
+            Some(_) => array(v, "publicMods")?
+                .iter()
+                .map(public_mod_of)
+                .collect::<R<Vec<_>>>()?
+                .into(),
+        },
+    })
+}
+
+/// public_mod_json の逆
+fn public_mod_of(v: &Json) -> R<PublicMod> {
+    let op = field(v, "op")?;
+    let temp = || -> R<bool> { boolean(op, "temp") };
+    let op = match string(op, "kind")? {
+        "buff" => PublicOp::Buff {
+            attack: int(op, "attack")?,
+            defense: int(op, "defense")?,
+        },
+        "cost" => PublicOp::Cost {
+            amount: int(op, "amount")?,
+            temp: temp()?,
+        },
+        "setCost" => PublicOp::SetCost {
+            value: int(op, "value")?,
+            temp: temp()?,
+        },
+        "boost" => PublicOp::Boost(int(op, "amount")?),
+        "gauge" => PublicOp::Gauge(int(op, "amount")?),
+        "keyword" => PublicOp::Keyword(keywords_of(op, "keywords")?),
+        "loseLastWords" => PublicOp::LoseLastWords,
+        k => return Err(format!("未知の公開された変更: {k}")),
+    };
+    Ok(PublicMod {
+        iids: iid_list(v, "iids")?.into(),
+        cond: hint_of(v.get("cond").unwrap_or(&Json::Null))?,
+        uses_gauge: v.get("usesGauge").is_some() && boolean(v, "usesGauge")?,
+        op,
+        turn: int(v, "turn")?,
     })
 }
 

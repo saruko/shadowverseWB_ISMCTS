@@ -1317,6 +1317,10 @@ pub fn evolve_follower(s: &mut GameState, p: PlayerIndex, iid: Iid, kind: Evolve
     // このバトル中の進化の回数・手札の奥義ゲージ（docs/rules.md 12章）
     if s.players[p].ext.rotation {
         s.players[p].ext.evolved_count += 1;
+        // 進化したことは公開情報。奥義ゲージを使う手札のカードだけ +1 されるので、条件付きで記録する
+        // （手札に使うカードがあるかどうかで記録を変えると、それが漏れる）
+        let hand: Vec<Iid> = s.players[p].hand.iter().map(|h| h.iid).collect();
+        s.log_public(p, hand, None, true, PublicOp::Gauge(1));
     }
     let d = data();
     if s.players[p]
@@ -2335,6 +2339,15 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
         } => {
             let a = val!(attack);
             let d = val!(defense);
+            log_zone_effect(
+                s,
+                &frame.ctx,
+                target,
+                PublicOp::Buff {
+                    attack: a,
+                    defense: d,
+                },
+            );
             for id in targets!(target) {
                 if let Some((q, i)) = s.find_follower(id) {
                     let f = &mut s.players[q].board.make_mut()[i];
@@ -2395,6 +2408,9 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
         } => {
             let kw = keywords.unwrap_or_default();
             let until = s.turn + 1;
+            if !kw.is_empty() {
+                log_zone_effect(s, &frame.ctx, target, PublicOp::Keyword(kw));
+            }
             for id in targets!(target) {
                 if let Some((q, i)) = s.find_board(id) {
                     let b = &mut s.players[q].board.make_mut()[i];
@@ -2459,6 +2475,7 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
             }
         }
         Effect::Spellboost { target, times } => {
+            log_zone_effect(s, &frame.ctx, target, PublicOp::Boost(*times));
             for id in targets!(target) {
                 if let Some((q, _)) = s.find_hand(id) {
                     fire_spellboost(s, q, id, *times);
@@ -2470,6 +2487,16 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
             amount,
             duration,
         } => {
+            let temp = *duration == Some(Duration::EndOfTurn);
+            log_zone_effect(
+                s,
+                &frame.ctx,
+                target,
+                PublicOp::Cost {
+                    amount: *amount,
+                    temp,
+                },
+            );
             for id in targets!(target) {
                 if let Some((q, i)) = s.find_hand(id) {
                     let h = &mut s.players[q].hand.make_mut()[i];
@@ -2822,6 +2849,16 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
             value,
             duration,
         } => {
+            let temp = *duration == Some(Duration::EndOfTurn);
+            log_zone_effect(
+                s,
+                &frame.ctx,
+                target,
+                PublicOp::SetCost {
+                    value: *value,
+                    temp,
+                },
+            );
             for id in targets!(target) {
                 if let Some((q, i)) = s.find_hand(id) {
                     let h = &mut s.players[q].hand.make_mut()[i];
@@ -2874,6 +2911,7 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
             }
         }
         Effect::LoseLastWords { target } => {
+            log_zone_effect(s, &frame.ctx, target, PublicOp::LoseLastWords);
             for id in targets!(target) {
                 if let Some(b) = s.board_card_mut(id) {
                     b.ext.lost_last_words = true;
@@ -2995,6 +3033,7 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
             }
         }
         Effect::AddGauge { target, amount } => {
+            log_zone_effect(s, &frame.ctx, target, PublicOp::Gauge(*amount));
             for id in targets!(target) {
                 if let Some((q, i)) = s.find_hand(id) {
                     s.players[q].hand.make_mut()[i].ext.gauge_evolves += amount;
@@ -3025,6 +3064,28 @@ fn revealed_hand_card(s: &mut GameState, c: CardIdx, iid: Option<Iid>) -> HandCa
     let mut h = s.new_hand_card(c, iid);
     h.revealed = true;
     h
+}
+
+/// 伏せたゾーン（手札・山札）全体を対象にする効果なら、公開された変更として記録する（PublicMod。AI の determinize が当て直す）。
+/// そのときゾーンにあったカードすべてと条件を記録する（当たったカードだけを記録すると、どれが条件に合うかが漏れる）。
+/// 選ぶ・ランダムに選ぶ等で 1 枚ずつ決めた対象は、どのカードかが相手に見えないので記録しない
+fn log_zone_effect(s: &mut GameState, ctx: &Ctx, target: &'static Target, op: PublicOp) {
+    let (deck, filter, side) = match target {
+        Target::Hand { filter, side } => (false, filter.as_ref(), *side),
+        Target::Deck { side, filter } => (true, filter.as_ref(), *side),
+        _ => return,
+    };
+    let cond = filter.map(|f| draw_hint(s, ctx, f));
+    let (ps, n) = side_of(s, ctx, side);
+    for &q in &ps[..n] {
+        let pl = &s.players[q];
+        let iids: Vec<Iid> = if deck {
+            pl.deck.iter().map(|r| r.iid).collect()
+        } else {
+            pl.hand.iter().map(|h| h.iid).collect()
+        };
+        s.log_public(q, iids, cond, false, op);
+    }
 }
 
 fn draw_hint(s: &GameState, ctx: &Ctx, f: &'static CardFilter) -> DrawHint {

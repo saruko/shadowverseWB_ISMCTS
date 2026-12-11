@@ -84,6 +84,40 @@ export interface DrawHint {
   ids?: string[];
   costMax?: number;
   costEq?: number;
+  // 公開された変更の記録（PublicMod）の条件にも使う項目（2026-12-11）
+  notTribe?: string;
+  costMin?: number;
+  costIn?: number[];
+  originalCostMin?: number;
+  originalCostMax?: number;
+  originalCostEq?: number;
+  originalCostIn?: number[];
+  spellboost?: boolean;
+  evidence?: boolean;
+  earthSigil?: boolean;
+  cardKeyword?: StaticKeyword[];
+}
+
+/**
+ * 伏せたカード（手札・山札）全体に公開された変更（rust/engine/src/state.rs の PublicMod）。相手に分かるのは
+ * 「そのときゾーンにあったカード（iids）のうち、条件（cond）に合うものが変わった」ことだけ。ルールには影響しない。
+ * 相手の AI の determinization が、引き直したカードに当て直す。TypeScript では読まず、そのまま受け渡す
+ */
+export interface PublicMod {
+  iids: number[];
+  cond: DrawHint | null;
+  /** 奥義ゲージを使うカードだけに当たる */
+  usesGauge?: boolean;
+  op:
+    | { kind: "buff"; attack: number; defense: number }
+    | { kind: "cost"; amount: number; temp: boolean }
+    | { kind: "setCost"; value: number; temp: boolean }
+    | { kind: "boost"; amount: number }
+    | { kind: "gauge"; amount: number }
+    | { kind: "keyword"; keywords: StaticKeyword[] }
+    | { kind: "loseLastWords" };
+  /** 記録したターン（ターン終了までの変更はこのターンだけ当てる） */
+  turn: number;
 }
 
 interface OnBoardBase extends CardRef {
@@ -191,6 +225,8 @@ export interface PlayerState {
    * TypeScript で読むのは rotation（デッキにスターター以外のカードがある）だけで、ほかの項目はそのまま受け渡す
    */
   ext?: { rotation?: boolean };
+  /** 伏せたカードに公開された変更の記録（無ければ省く） */
+  publicMods?: PublicMod[];
 }
 
 export type Phase = "mulligan" | "main" | "ended";

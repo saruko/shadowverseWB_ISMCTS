@@ -238,25 +238,40 @@ fn countdown_value(
     v * ai_data().decay_pow(w.countdown_decay, countdown)
 }
 
+/// 場のカード f がカード固有の能力（カードごとの表から引く分）を失っているか。
+/// ability_loss が false（凍結した物差し）なら、失っていても数える（2026-12-11 より前の評価）
+fn own_lost(f: &OnBoard, ability_loss: bool) -> bool {
+    ability_loss && f.ext.silenced
+}
+
+/// 場のカード f が【ラストワード】（固有・付与のどちらも）を失っているか（同上）
+fn last_words_lost(f: &OnBoard, ability_loss: bool) -> bool {
+    ability_loss && f.ext.lost_last_words
+}
+
 /// 相手のターン終了時に自壊するフォロワーか（付与されたものも含む）
-pub fn is_doomed(f: &OnBoard) -> bool {
-    tables().doomed[f.card as usize]
+pub fn is_doomed(f: &OnBoard, ability_loss: bool) -> bool {
+    (!own_lost(f, ability_loss) && tables().doomed[f.card as usize])
         || f.granted
             .iter()
             .any(|a| is_self_destroy_at_opponent_turn_end(a))
 }
 
-fn last_words_amount(s: &GameState, owner: PlayerIndex) -> (i32, i32) {
+fn last_words_amount(s: &GameState, owner: PlayerIndex, ability_loss: bool) -> (i32, i32) {
     let t = tables();
     let me = &s.players[owner];
     let opp = &s.players[opponent(owner)];
     let mut damage = 0;
     let mut heal = 0;
     for c in &me.board {
-        if !c.is_follower {
+        if !c.is_follower || last_words_lost(c, ability_loss) {
             continue;
         }
-        let base = t.last_words_payoff[c.card as usize].unwrap_or((0, 0));
+        let base = if own_lost(c, ability_loss) {
+            (0, 0)
+        } else {
+            t.last_words_payoff[c.card as usize].unwrap_or((0, 0))
+        };
         let extra = if !c.granted.is_empty() {
             last_words_payoff(c.granted.iter().copied())
         } else {
@@ -306,6 +321,10 @@ fn last_words_summon_value<'a>(abilities: impl Iterator<Item = &'a Ability>, w: 
 pub struct EvalWeights {
     pub w: Weights,
     summon: OnceLock<Vec<f64>>,
+    /// 能力を失った場のカードの、固有の能力・【ラストワード】を数えない（2026-12-11。new では true）
+    ability_loss: bool,
+    /// 貪欲法（choose_greedy）の引き直しで、相手の伏せたカードに公開された変更を当て直す（2026-12-11。new では true）
+    public_info: bool,
 }
 
 impl EvalWeights {
@@ -313,7 +332,23 @@ impl EvalWeights {
         EvalWeights {
             w,
             summon: OnceLock::new(),
+            ability_loss: true,
+            public_info: true,
         }
+    }
+    /// 能力を失った場のカードも、失う前と同じに数える（凍結した物差し用。2026-12-11 より前の評価）
+    pub fn without_ability_loss(mut self) -> EvalWeights {
+        self.ability_loss = false;
+        self
+    }
+    /// 貪欲法の引き直しで、相手の公開された変更を当て直さない（凍結した物差し用。2026-12-11 より前の引き直し）
+    pub fn without_public_info(mut self) -> EvalWeights {
+        self.public_info = false;
+        self
+    }
+    /// 貪欲法の引き直しで、相手の公開された変更を当て直すか
+    pub fn public_info(&self) -> bool {
+        self.public_info
     }
     fn summon_of(&self, c: CardIdx) -> f64 {
         self.summon.get_or_init(|| {
@@ -326,7 +361,11 @@ impl EvalWeights {
 
 impl Clone for EvalWeights {
     fn clone(&self) -> Self {
-        EvalWeights::new(self.w.clone())
+        EvalWeights {
+            ability_loss: self.ability_loss,
+            public_info: self.public_info,
+            ..EvalWeights::new(self.w.clone())
+        }
     }
 }
 
@@ -342,11 +381,15 @@ fn follower_value(f: &OnBoard, ew: &EvalWeights) -> f64 {
     for k in f.temp_keywords.iter() {
         v += kw_value(k) * w.keywords;
     }
-    if w.passive != 0.0 && tables().passive[f.card as usize] {
+    if w.passive != 0.0 && !own_lost(f, ew.ability_loss) && tables().passive[f.card as usize] {
         v += w.passive;
     }
-    if w.last_words_summon != 0.0 {
-        let mut s = ew.summon_of(f.card);
+    if w.last_words_summon != 0.0 && !last_words_lost(f, ew.ability_loss) {
+        let mut s = if own_lost(f, ew.ability_loss) {
+            0.0
+        } else {
+            ew.summon_of(f.card)
+        };
         if !f.granted.is_empty() {
             s += last_words_summon_value(f.granted.iter().copied(), w);
         }
@@ -375,7 +418,7 @@ fn board_value(c: &OnBoard, ew: &EvalWeights, jeanne: Option<&[i32]>) -> f64 {
 
 fn discounted_board_value(c: &OnBoard, ew: &EvalWeights, jeanne: Option<&[i32]>) -> f64 {
     let v = board_value(c, ew, jeanne);
-    if ew.w.doomed != 1.0 && c.is_follower && is_doomed(c) {
+    if ew.w.doomed != 1.0 && c.is_follower && is_doomed(c, ew.ability_loss) {
         v * ew.w.doomed
     } else {
         v
@@ -420,8 +463,8 @@ pub fn evaluate_with(s: &GameState, p: PlayerIndex, ew: &EvalWeights) -> f64 {
     }
     v -= opp_board * w.opp_board;
     if w.last_words != 0.0 {
-        let mine = last_words_amount(s, p);
-        let theirs = last_words_amount(s, opponent(p));
+        let mine = last_words_amount(s, p, ew.ability_loss);
+        let theirs = last_words_amount(s, opponent(p), ew.ability_loss);
         v += (mine.0 as f64 * w.opp_hp + mine.1 as f64 * w.my_hp
             - theirs.0 as f64 * w.my_hp
             - theirs.1 as f64 * w.opp_hp)
@@ -498,7 +541,7 @@ pub fn evaluate_with(s: &GameState, p: PlayerIndex, ew: &EvalWeights) -> f64 {
             if c.is_follower {
                 v += c.attack as f64
                     * w.lethal_attack
-                    * if w.doomed != 1.0 && is_doomed(c) {
+                    * if w.doomed != 1.0 && is_doomed(c, ew.ability_loss) {
                         w.doomed
                     } else {
                         1.0

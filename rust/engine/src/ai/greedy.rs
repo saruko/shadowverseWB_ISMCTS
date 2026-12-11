@@ -1,7 +1,7 @@
 //! 貪欲法の AI（src/ai/greedy.ts）。各合法手を適用した後の盤面を評価し、最も良いものを選ぶ。
 
 use super::aidata::ai_data;
-use super::determinize::determinize;
+use super::determinize::determinize_with_belief;
 use super::eval::{evaluate_with, EvalWeights};
 use super::rhino::deck_class_of;
 use super::{Agent, Rng};
@@ -130,7 +130,8 @@ pub fn choose_greedy(
     let s = if omniscient {
         real
     } else {
-        det = determinize(real, p, rng, false);
+        // 相手の伏せたカードに公開された変更は、重みの設定で当て直す（凍結した物差しは当て直さない）
+        det = determinize_with_belief(real, p, rng, false, false, w.public_info(), None);
         &det
     };
     if matches!(first, Action::Choose(_) | Action::Mode(_)) {

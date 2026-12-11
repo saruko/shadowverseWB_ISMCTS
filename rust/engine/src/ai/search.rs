@@ -7,7 +7,7 @@
 
 use super::aidata::{ai_data, Weights};
 use super::converging::{converging_attacks, dominated_attack, settle_converging_trades_with};
-use super::determinize::determinize_with_belief;
+use super::determinize::{determinize_with_belief, OppDeckPrior};
 use super::entitynet::EntityNet;
 use super::eval::{evaluate_with, EvalWeights};
 use super::exact_lethal::{search_exact_lethal, sure_lethal_options};
@@ -170,6 +170,12 @@ pub struct SearchOptions {
     pub peek_opp_hand: bool,
     /// 相手の手札の古さ（iid 順）と最大 PP に基づき、未プレイの高コストカードを重み付きサンプリングする
     pub belief_opp_hand: bool,
+    /// 相手の伏せた手札・山札に公開された変更（スペルブーストの回数・全体へのバフ・コスト変化等。PublicMod）を、
+    /// 引き直したカードに当て直す（2026-12-11。凍結した物差しは false）
+    pub keep_opp_public: bool,
+    /// 相手の伏せたカードを、実際のデッキではなく候補のデッキから推定したデッキで引き直す
+    /// （OppDeckPrior。実機と同じく相手のデッキリストを知らない条件。None なら実際のデッキ、2026-12-11）
+    pub infer_opp_deck: Option<Arc<OppDeckPrior>>,
     /// ターン間のマクロアクション MCTS（PUCT + 偶数プライ先読み）。None なら従来の固定サンプル読み直し
     pub mcts: Option<MacroMctsOptions>,
     pub opp_fuse: bool,
@@ -237,6 +243,8 @@ impl Default for SearchOptions {
             opp_hand_common: true,
             peek_opp_hand: false,
             belief_opp_hand: false,
+            keep_opp_public: true,
+            infer_opp_deck: None,
             mcts: None,
             opp_fuse: false,
             danger_rescore: 0,
@@ -897,6 +905,8 @@ pub fn plan_turn_traced(
                         &mut r,
                         opts.peek_opp_hand,
                         opts.belief_opp_hand,
+                        opts.keep_opp_public,
+                        opts.infer_opp_deck.as_deref(),
                     );
                     if opts.resample_draws {
                         resample_own_draws(&mut d, root, p, &mut r);
@@ -913,6 +923,8 @@ pub fn plan_turn_traced(
                         rng,
                         opts.peek_opp_hand,
                         opts.belief_opp_hand,
+                        opts.keep_opp_public,
+                        opts.infer_opp_deck.as_deref(),
                     );
                     let (v, after) = read_once(&pl, &d, rng);
                     sum += v;
@@ -1048,6 +1060,13 @@ fn score_to_prob(v: f64) -> f64 {
     }
 }
 
+/// score_to_prob の逆。MCTS の結果を評価の点数の単位に戻す（choose_action の、サンプルが足りない手を割り引く 0.5 等が点数の単位のため）
+#[inline]
+fn prob_to_score(q: f64) -> f64 {
+    let q = q.clamp(1e-6, 1.0 - 1e-6);
+    (q / (1.0 - q)).ln() / 0.015
+}
+
 /// ターン間のマクロアクション MCTS（PUCT + Common Random Numbers + 偶数プライ先読み）
 fn plan_turn_mcts(
     root: &Rc<GameState>,
@@ -1062,30 +1081,48 @@ fn plan_turn_mcts(
     if terminals.is_empty() {
         return Vec::new();
     }
-    // ターン末スコア降順に並べ、重複盤面を除いて上位 root_k 個のマクロアクションを抽出
+    // ターン末スコア降順に並べ、重複盤面を除いて root_k 個のマクロアクションを抽出する。
+    // 先に最初の手ごとに最良の盤面を取り（従来の読み直しと同じく最初の手の種類を確保）、残りの枠を上位の盤面で埋める
     let mut order: Vec<usize> = (0..terminals.len()).collect();
     order.sort_by(|&x, &y| by_value_desc(terminals[x].value, terminals[y].value));
+    // 即勝ちがあれば最優先で返す
+    if let Some(&i) = order.iter().find(|&&i| {
+        terminals[i].state.phase == Phase::Ended && terminals[i].state.winner == Some(p)
+    }) {
+        let t = &terminals[i];
+        return vec![(
+            t.first.clone(),
+            Plan {
+                action: t.first.clone(),
+                value: t.value,
+                steps: pl.steps_of(t.path),
+                reads: Vec::new(),
+            },
+        )];
+    }
+    let limit = mcts.root_k.max(1);
     let mut seen = TurnOrderSet::default();
     let mut cands: Vec<usize> = Vec::new();
-    for i in order {
+    let mut firsts: Vec<&Action> = Vec::new();
+    for &i in &order {
         let t = &terminals[i];
-        // 即勝ちがあれば最優先で返す
-        if t.state.phase == Phase::Ended && t.state.winner == Some(p) {
-            return vec![(
-                t.first.clone(),
-                Plan {
-                    action: t.first.clone(),
-                    value: 1.0,
-                    steps: pl.steps_of(t.path),
-                    reads: Vec::new(),
-                },
-            )];
+        if cands.len() >= limit {
+            break;
         }
+        if firsts.contains(&&t.first) {
+            continue;
+        }
+        firsts.push(&t.first);
         if seen.add(&t.state) {
             cands.push(i);
-            if cands.len() >= mcts.root_k.max(1) {
-                break;
-            }
+        }
+    }
+    for &i in &order {
+        if cands.len() >= limit {
+            break;
+        }
+        if seen.add(&terminals[i].state) {
+            cands.push(i);
         }
     }
     if cands.is_empty() {
@@ -1229,8 +1266,15 @@ fn plan_turn_mcts(
         } else {
             let base = settled_states[chosen].as_ref().unwrap_or(&node.state);
             let mut r = Rng::new(common_seeds[visit_idx]);
-            let mut det =
-                determinize_with_belief(base, p, &mut r, opts.peek_opp_hand, opts.belief_opp_hand);
+            let mut det = determinize_with_belief(
+                base,
+                p,
+                &mut r,
+                opts.peek_opp_hand,
+                opts.belief_opp_hand,
+                opts.keep_opp_public,
+                opts.infer_opp_deck.as_deref(),
+            );
             if opts.resample_draws {
                 resample_own_draws(&mut det, root, p, &mut r);
             }
@@ -1285,9 +1329,10 @@ fn plan_turn_mcts(
             continue;
         }
         let node = &terminals[cands[c]];
-        // 訪問回数が少ない候補の運の上振れを抑えるため、微小な信頼ペナルティを加味したスコア
+        // 訪問回数が少ない候補の運の上振れを抑えるため、微小な信頼ペナルティを加味したスコア。
+        // 呼び出し側（choose_action 等）は評価の点数の単位で扱うので、確率から点数に戻す
         let mean_q = sum_prob[c] / visits[c] as f64;
-        let value = mean_q - 0.02 / (visits[c] as f64).sqrt();
+        let value = prob_to_score(mean_q - 0.02 / (visits[c] as f64).sqrt());
         let replace = match result.iter().find(|(k, _)| *k == node.first) {
             None => true,
             Some((_, cur)) => value > cur.value,
@@ -1671,11 +1716,16 @@ impl SearchAgent {
         );
         let mut pw = ad.default_weights.clone();
         pw.doomed = w.w.doomed;
+        // 選択肢を貪欲法で選ぶときの引き直しも、相手の公開された変更を当て直すかを設定に合わせる（凍結した物差しは当て直さない）
+        let mut default_w = EvalWeights::new(ad.default_weights.clone());
+        if !opts.keep_opp_public {
+            default_w = default_w.without_public_info();
+        }
         SearchAgent {
             opts,
             w,
             policy_w: EvalWeights::new(pw),
-            default_w: EvalWeights::new(ad.default_weights.clone()),
+            default_w,
             plans: [None, None],
             reads: [Vec::new(), Vec::new()],
         }
@@ -1764,6 +1814,8 @@ impl SearchAgent {
                 rng,
                 opts.peek_opp_hand,
                 opts.belief_opp_hand,
+                opts.keep_opp_public,
+                opts.infer_opp_deck.as_deref(),
             ));
             let mut trace = PlanTrace::default();
             let plans = plan_turn_traced(&det, p, &env, rng, true, Some(&mut trace));
@@ -1941,6 +1993,8 @@ impl SearchAgent {
                 &mut r,
                 self.opts.peek_opp_hand,
                 self.opts.belief_opp_hand,
+                self.opts.keep_opp_public,
+                self.opts.infer_opp_deck.as_deref(),
             );
             sum += read_once(&pl, &d, &mut r).0;
         }
@@ -2060,6 +2114,8 @@ impl Agent for SearchAgent {
                 rng,
                 opts.peek_opp_hand,
                 opts.belief_opp_hand,
+                opts.keep_opp_public,
+                opts.infer_opp_deck.as_deref(),
             ));
             for (k, sample) in plan_turn(&det, p, &env, rng, true) {
                 match totals.iter_mut().find(|t| t.action == k) {

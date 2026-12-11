@@ -195,6 +195,8 @@ export const WITCH_ROT: Record<string, CardAbilities> = {
     abilities: [
       fanfare(summon("ガーディアンゴーレム", 2)),
       onAllyEnter({ type: "follower", tribe: "ゴーレム" }, earthRite(1, evolveIt(EVENT))),
+      // 能力調整（2026-11-26）で追加
+      onSuperEvolve(choose(allyFollowers({ tribe: "ゴーレム" })), grant(slot(), ["storm"])),
     ],
   },
   [id("壮美なる明越花")]: {

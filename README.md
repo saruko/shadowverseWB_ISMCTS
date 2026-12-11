@@ -84,6 +84,58 @@ npm run pack-run   # 1 回分の出力（自己対戦・モデル・ログ）を
 各コマンドが受け付ける引数の一覧は [`docs/commands.md`](docs/commands.md) にあります。
 ローテーションのデッキで補正を学び直す一連の手順は `bash scripts/rotation-retrain.sh <作業フォルダ>`（中身はファイルの先頭）です。
 
+### 本番 6 万試合の自己対戦・GPU 学習手順（17 ゾーン＋Policy＋Belief）
+
+PyTorch（CUDA）環境がある場合、チャンク単位（例: 3,000 試合 × 20 チャンク＝60,000 試合）で自己対戦データを生成し、同一データから 17 ゾーン MLP（`.vnbin`）と小型 Entity Transformer（`.etbin`）の両方を学習できます。
+
+0. **出発点のモデルを今の入力の並び（17 ゾーンと、2026-12-11 に足した山札・手札のバフ・証拠・能力を失ったカード等の数値の入力）に広げる**（自己対戦はモデルが持つ入力しか書き出さないので、広げないと足した入力がデータに現れない）:
+   ```sh
+   npm run td -- extend --model data/value-net-rotation.json --out <作業フォルダ>/m0.json
+   python scripts/td_train_gpu.py --model <作業フォルダ>/m0.json --out <作業フォルダ>/m0.vnbin --convert-only
+   ```
+   足したゾーンの重みは 0 なので、補正は元のモデルと同じです。
+
+1. **自己対戦データの生成**（チャンク `i = 0..19` ごとに `--start` を 3,000 ずつずらして実行）:
+   ```sh
+   svwb td selfplay --model <作業フォルダ>/m0.vnbin --games 3000 --start <開始シード> \
+     --eps 0.1 --opp beam --iv 3 --ivZone both --imagined 2 --sampling default \
+     --policy 1 --belief 1 --decks <デッキ一覧> --out <作業フォルダ>/data/r<i>.jsonl
+   ```
+2. **17 ゾーン MLP（`.vnbin`）の GPU 学習**（`--cache` で 2 回目以降の読み込みを高速化）:
+   ```sh
+   python scripts/td_train_gpu.py \
+     --model <作業フォルダ>/m0.vnbin \
+     --data "<作業フォルダ>/data/r*.jsonl" \
+     --cache <作業フォルダ>/data/cache_v17.npz \
+     --out <作業フォルダ>/m2-v17.vnbin \
+     --epochs 12 --batch 2048 --lr 0.0005 --schedule cosine --l2 0.001 \
+     --best 1 --bestOn end,imagined --ivRes 0 --device cuda
+   ```
+3. **17 ゾーン Entity Transformer＋PointerPolicy＋OpponentBelief（`.etbin`）の GPU 学習**:
+   ```sh
+   python scripts/entity_transformer.py \
+     --model <作業フォルダ>/m0.vnbin \
+     --cards data/cards.json \
+     --data "<作業フォルダ>/data/r*.jsonl" \
+     --out <作業フォルダ>/et-v2.pt \
+     --out-etbin <作業フォルダ>/et-v2.etbin \
+     --epochs 8 --batch 1024 --lr 0.001 --policy-weight 0.5 --belief-weight 0.3 --device cuda
+   ```
+   Policy は、場と手札の並び（自己対戦の `"b"`・`"h"`。`--board 1` が既定）がある局面だけで学びます。
+   OpponentBelief（相手の手札の予測）は学習の補助損失だけで、`.etbin` には書き出さず、探索（相手の手札の引き直し）にもまだ使いません。
+4. **勝率比較は 1 つずつ足して切り分ける**（まとめて入れると、どれが効いたか分からない）:
+   ```sh
+   # (a) Entity Transformer を葉の評価だけに入れる（MCTS なし）
+   svwb compare 500 \
+     '{"valueNet":"<作業フォルダ>/m2-v17.vnbin","leafValueNet":"<作業フォルダ>/et-v2.etbin"}' \
+     '{"valueNet":"<作業フォルダ>/m2-v17.vnbin"}' --decks <デッキ一覧>
+   # (b) 採用した後で、MCTS と Policy prior を 1 つずつ足す（例: MCTS＋Policy prior）
+   svwb compare 500 \
+     '{"valueNet":"<作業フォルダ>/m2-v17.vnbin","leafValueNet":"<作業フォルダ>/et-v2.etbin","policyPriorMix":0.5,"mcts":{"sims":32,"rootK":8,"depth":2}}' \
+     '{"valueNet":"<作業フォルダ>/m2-v17.vnbin","leafValueNet":"<作業フォルダ>/et-v2.etbin"}' --decks <デッキ一覧>
+   ```
+   勝った候補は、選ぶのに使っていない試合番号で確かめ直してから採用します（CLAUDE.md の 8 項）。
+
 ## ディレクトリ構成
 
 ```

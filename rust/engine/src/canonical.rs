@@ -216,6 +216,13 @@ fn player_canon(p: &PlayerState) -> String {
             e.leader_plus
         ));
     }
+    // 手札からプレイしたカード（PlayerExt::played。ローテーションの試合だけ記録し、無ければ書かない。2026-12-11）
+    if !p.ext.played.is_empty() {
+        out.push_str(&format!(
+            ";P{}",
+            join(&p.ext.played, |c| cid(*c).to_string(), ",")
+        ));
+    }
     // 相手に分からない捨てたカード（無ければ書かない）
     if !p.hidden_discards.is_empty() {
         out.push_str(&format!(

@@ -60,6 +60,7 @@ import {
   onEvolve,
   onEvolved,
   onSuperEvolve,
+  onSuperEvolveInstead,
   onTurnEnd,
   onTurnStart,
   oncePerOwnTurn,
@@ -193,10 +194,17 @@ export const ELF_ROT: Record<string, CardAbilities> = {
   },
   // X は自分の【コンボ】（これのプレイを含む）
   [id("優雅なる虫風花")]: { abilities: [spell(draw(COMBO))] },
+  // 能力調整（2026-11-26）: 【進化時】の 5 枚 → 6 枚、【超進化時】を追加。
+  // 【超進化時】の「それ」は【進化時】で加えたカード（ラバーズネクロマンサーと同じ読み。docs/rules.md「超進化と【進化時】」）
   [id("天踏む《吊るされた男》・ローフラッド")]: {
     abilities: [
       fanfare(buff(THIS, COMBO, COMBO)),
-      onEvolve(discard(handCards()), copy(fromZone("deck", "opponent", "random"), 5, "hand", { hidden: true })),
+      onEvolve(discard(handCards()), copy(fromZone("deck", "opponent", "random"), 6, "hand", { hidden: true })),
+      onSuperEvolveInstead(
+        discard(handCards()),
+        copy(fromZone("deck", "opponent", "random"), 6, "hand", { hidden: true, slot: "c" }),
+        costChange(slot("c"), -1),
+      ),
     ],
   },
   [id("虫風花・ミロク")]: { abilities: [fanfare(...mirokuFx), onEvolve(...mirokuFx)] },

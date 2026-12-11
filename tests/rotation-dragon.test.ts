@@ -431,14 +431,16 @@ describe("ドラゴン（ローテーション）", () => {
     expect(crestOf(s, me, "クレッセント・チューブ・ライド")?.countdown).toBe(3);
   });
 
-  it("波揺花・ユウベ: 進化時に手札1枚を捨ててクレスト。海洋・フォロワーの攻撃で+1/+0、ターンに1回『大海のオルカ』", () => {
+  it("波揺花・ユウベ: 進化時に手札1枚を捨ててPP最大値+1（2026-11-26 の能力調整）、クレスト。海洋・フォロワーの攻撃で+1/+0、ターンに1回『大海のオルカ』", () => {
     let { s, me, opp } = setup({ turn: 10 });
+    s.players[me].maxPp = 8;
     const y = toHand(s, me, "波揺花・ユウベ");
     s = play(s, y);
     expect(names(s, me)).toEqual(["波揺花・ユウベ", "大海のオルカ"]);
     toHand(s, me, "焦龍の午睡");
     s = applyAction(s, { type: "evolve", iid: y });
     expect(s.players[me].hand).toEqual([]);
+    expect(s.players[me].maxPp).toBe(9);
     expect(crestOf(s, me, "波揺花・ユウベ")).toBeDefined();
     const o1 = toBoard(s, me, "大海のオルカ");
     const o2 = toBoard(s, me, "大海のオルカ");
@@ -785,7 +787,7 @@ describe("ドラゴン（第10弾）", () => {
     expect(follower(s, t.iid)?.defense).toBe(5);
   });
 
-  it("天喰の強奪犯: 手札の証拠・アミュレット1枚を捨ててPP最大値+1。進化時に選んだフォロワーに3ダメージ", () => {
+  it("天喰の強奪犯: 手札の証拠・アミュレット1枚を捨ててPP最大値+1。進化時に選んだフォロワーに4ダメージ（2026-11-26 の能力調整）", () => {
     let { s, me, opp } = setup({ turn: 5 });
     s.players[me].maxPp = 9;
     toHand(s, me, "神域の物証");
@@ -795,8 +797,9 @@ describe("ドラゴン（第10弾）", () => {
     s = play(s, r);
     expect(handNames(s, me)).toEqual(["神域の物証"]);
     expect(s.players[me].maxPp).toBe(10);
+    expect(follower(s, r)).toMatchObject({ attack: 4, defense: 4 });
     s = applyAction(s, { type: "evolve", iid: r });
-    expect(follower(s, t.iid)?.defense).toBe(2);
+    expect(follower(s, t.iid)?.defense).toBe(1);
   });
 
   it("天喰の強奪犯: 手札に証拠・アミュレットが無くてもPP最大値+1", () => {
