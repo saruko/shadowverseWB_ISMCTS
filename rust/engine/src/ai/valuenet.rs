@@ -872,7 +872,7 @@ pub fn default_value_net() -> &'static ValueNet {
     })
 }
 
-/// ローテーションの試合の補正（data/value-net-rotation.json。2026-10-26 の m1）。ネイティブの svwb は埋め込んだものを使う。
+/// ローテーションの試合の補正（data/value-net-rotation.json。2026-12-13 から m1b）。ネイティブの svwb は埋め込んだものを使う。
 /// ブラウザ用の WASM には大きさのため埋め込まず（約 9 → 21 MB になる）、使う側が set_rotation_value_net で渡す（Node は src/engine/wasm.ts）
 static ROTATION_NET: OnceLock<ValueNet> = OnceLock::new();
 
