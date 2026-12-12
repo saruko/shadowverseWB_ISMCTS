@@ -16,14 +16,20 @@ const CLASSES: [ClassId; 7] = [
     ClassId::Nemesis,
 ];
 
-/// ランダムなデッキ（クラスとニュートラルのスターターのカードから 40 枚）
-fn random_deck(g: u32, i: u32) -> Vec<CardIdx> {
+/// ランダムなデッキ（クラスとニュートラルのスターターのカード、rotation ならローテーションのカード（トークンを除く）から 40 枚）
+fn random_deck(g: u32, i: u32, rotation: bool) -> Vec<CardIdx> {
     let cls = CLASSES[((g + i * 3) % 7) as usize];
     let pool: Vec<CardIdx> = data()
         .cards
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.starter && (c.class == cls || c.class == ClassId::Neutral))
+        .filter(|(_, c)| {
+            (if rotation {
+                c.rotation && !c.token
+            } else {
+                c.starter
+            }) && (c.class == cls || c.class == ClassId::Neutral)
+        })
         .map(|(i, _)| i as CardIdx)
         .collect();
     let mut pick = Chooser::new((g * 2 + i + 1).wrapping_mul(40503));
@@ -34,7 +40,7 @@ fn random_deck(g: u32, i: u32) -> Vec<CardIdx> {
 pub fn game_setup(g: u32, random_decks: bool) -> ([Vec<CardIdx>; 2], u32) {
     let seed = (g + 1).wrapping_mul(2654435761);
     if random_decks {
-        return ([random_deck(g, 0), random_deck(g, 1)], seed);
+        return ([random_deck(g, 0, false), random_deck(g, 1, false)], seed);
     }
     let decks = &data().decks;
     let n = decks.len() as u32;
@@ -60,9 +66,27 @@ impl Chooser {
 pub fn play_random(
     g: u32,
     random_decks: bool,
-    mut visit: impl FnMut(usize, &GameState, &[Action]),
+    visit: impl FnMut(usize, &GameState, &[Action]),
 ) -> GameState {
     let (decks, seed) = game_setup(g, random_decks);
+    play_random_from(decks, seed, visit)
+}
+
+/// 試合 g を、ローテーションのカードのランダムなデッキとランダムな手で打つ（ルールの指紋 `golden::rules_fingerprint`）
+pub fn play_random_rotation(g: u32, visit: impl FnMut(usize, &GameState, &[Action])) -> GameState {
+    let seed = (g + 1).wrapping_mul(2654435761);
+    play_random_from(
+        [random_deck(g, 0, true), random_deck(g, 1, true)],
+        seed,
+        visit,
+    )
+}
+
+fn play_random_from(
+    decks: [Vec<CardIdx>; 2],
+    seed: u32,
+    mut visit: impl FnMut(usize, &GameState, &[Action]),
+) -> GameState {
     let mut pick = Chooser::new(seed);
     let mut s = create_game([&decks[0], &decks[1]], seed);
     let mut step = 0;

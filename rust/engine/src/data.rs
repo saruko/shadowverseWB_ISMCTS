@@ -1500,6 +1500,8 @@ pub struct Data {
     pub earth_sigil_token: CardIdx,
     pub var_fused_cost: VarId,
     pub var_fused_kinds: VarId,
+    /// プレイしたフォロワーのファンファーレが連携を判定する、プレイする前の連携の数＋1（0 は未設定。docs/rules.md 12章「連携と自分のファンファーレ」）
+    pub var_link_before_play: VarId,
     /// カードごと: 「手札で働く」「デッキで働く」能力を持つか、奥義ゲージを使うか（docs/rules.md 12章）
     pub zone_hand: Vec<bool>,
     pub zone_deck: Vec<bool>,
@@ -1600,6 +1602,7 @@ pub fn load(json: &str) -> Data {
     });
     let var_fused_cost = var_id_now("fusedCost");
     let var_fused_kinds = var_id_now("fusedKinds");
+    let var_link_before_play = var_id_now("linkBeforePlay");
     let card_ab: HashMap<String, CardAbilities> =
         serde_json::from_value(raw.card_abilities).unwrap_or_else(|e| panic!("cardAbilities: {e}"));
     let crest_ab: HashMap<String, CardAbilities> = serde_json::from_value(raw.crest_abilities)
@@ -1670,6 +1673,7 @@ pub fn load(json: &str) -> Data {
         earth_sigil_token,
         var_fused_cost,
         var_fused_kinds,
+        var_link_before_play,
         zone_hand,
         zone_deck,
         uses_gauge,

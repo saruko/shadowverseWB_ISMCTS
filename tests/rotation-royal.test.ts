@@ -401,9 +401,9 @@ describe("第7弾", () => {
     expect(names(t, me)).toEqual(["統音のアナテマ・ギルダリア", "スティールナイト", "スティールナイト"]);
     expect(board(t, me).slice(1).every((c) => c.keywords.includes("rush"))).toBe(true);
     expect(hp(t, opp)).toBe(18);
-    // 連携が足りなければ何もしない
+    // 連携はプレイする前の数で判定する（これ自身は数えない。docs/rules.md 12章「連携と自分のファンファーレ」）ので、19 では働かない
     const u = setup();
-    setLink(u.s, u.me, 18);
+    setLink(u.s, u.me, 19);
     const t2 = play(u.s, toHand(u.s, u.me, "統音のアナテマ・ギルダリア"));
     expect(t2.players[u.me].crests).toHaveLength(0);
     expect(names(t2, u.me)).toEqual(["統音のアナテマ・ギルダリア"]);
@@ -495,11 +495,16 @@ describe("第8弾", () => {
 
   it("天命の弾丸・バニー＆バロン: 同名を出す。連携_20 で4ダメージ", () => {
     const { s, me, opp } = setup();
-    setLink(s, me, 18);
-    // これと出したもので20
+    setLink(s, me, 20);
     const t = play(s, toHand(s, me, "天命の弾丸・バニー＆バロン"));
     expect(names(t, me)).toEqual(["天命の弾丸・バニー＆バロン", "天命の弾丸・バニー＆バロン"]);
     expect(hp(t, opp)).toBe(16);
+    // 実機（swb-core の記録 V07a/V07b）: 連携19 では、これと出したもので21になっても働かない
+    const u = setup();
+    setLink(u.s, u.me, 19);
+    const t2 = play(u.s, toHand(u.s, u.me, "天命の弾丸・バニー＆バロン"));
+    expect(names(t2, u.me)).toEqual(["天命の弾丸・バニー＆バロン", "天命の弾丸・バニー＆バロン"]);
+    expect(hp(t2, u.opp)).toBe(20);
   });
 
   it("焦がれし炎将・マーズ: 兵士が出るたびに+2/+0と突進、これは+1/+0", () => {

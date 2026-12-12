@@ -380,6 +380,8 @@ pub fn is_rhino_play(s: &GameState, a: &Action) -> bool {
         .is_some_and(|h| tag(h.card) == Tag::Rhino)
 }
 
+// 条件を 1 つずつ書いた形のまま（clippy の提案の形は読みにくい）
+#[allow(clippy::nonminimal_bool)]
 fn rhino_order(s: &GameState, p: PlayerIndex, actions: Vec<Action>) -> Vec<Action> {
     let mut out: Vec<Action> = actions
         .into_iter()

@@ -55,36 +55,29 @@ impl PriorDeck {
 /// 手札からプレイしたカード・場に出たフォロワー・場と破壊されたアミュレットの、カードごとに多い方に、
 /// 中身の公開されている手札のカードを足す（プレイして場に出たカードを二重に数えないため多い方を取る）
 pub fn public_deck_counts(pl: &PlayerState) -> Vec<(CardIdx, u32)> {
-    let mut played: BTreeMap<CardIdx, u32> = BTreeMap::new();
-    let mut entered: BTreeMap<CardIdx, u32> = BTreeMap::new();
-    let mut amulets: BTreeMap<CardIdx, u32> = BTreeMap::new();
-    let mut revealed: BTreeMap<CardIdx, u32> = BTreeMap::new();
+    // カードごとに [プレイした, 場に出た, アミュレット, 公開された手札] の枚数
+    let mut counts: BTreeMap<CardIdx, [u32; 4]> = BTreeMap::new();
+    let mut add = |c: CardIdx, k: usize| counts.entry(c).or_default()[k] += 1;
     for &c in pl.ext.played.iter() {
-        *played.entry(c).or_default() += 1;
+        add(c, 0);
     }
     for &c in pl.ext.entered.iter() {
-        *entered.entry(c).or_default() += 1;
+        add(c, 1);
     }
     for c in pl.board.iter().filter(|c| !c.is_follower) {
-        *amulets.entry(c.card).or_default() += 1;
+        add(c.card, 2);
     }
     for &c in pl.destroyed_amulets.iter() {
-        *amulets.entry(c).or_default() += 1;
+        add(c, 2);
     }
     for h in pl.hand.iter().filter(|h| is_public(h)) {
-        *revealed.entry(h.card).or_default() += 1;
+        add(h.card, 3);
     }
-    let mut out: BTreeMap<CardIdx, u32> = BTreeMap::new();
-    for m in [&played, &entered, &amulets] {
-        for (&c, &n) in m {
-            let e = out.entry(c).or_default();
-            *e = (*e).max(n);
-        }
-    }
-    for (&c, &n) in &revealed {
-        *out.entry(c).or_default() += n;
-    }
-    out.into_iter().filter(|&(c, _)| !card(c).token).collect()
+    counts
+        .into_iter()
+        .filter(|&(c, _)| !card(c).token)
+        .map(|(c, [p, e, a, r])| (c, p.max(e).max(a) + r))
+        .collect()
 }
 
 /// 相手 o の伏せたカード n 枚を、推定したデッキから作る。相手のクラスの候補が無ければ None（実際のカードのまま）。
@@ -293,6 +286,8 @@ pub fn determinize_with_belief(
     rng.shuffle(&mut pool);
     // 条件付きで引いたカードから先に、条件に合うカードを取る
     let mut assigned: Vec<(Iid, CardIdx)> = Vec::new();
+    // pool のうち、伏せた手札に割り当て済みで山札に回さない先頭の枚数（重み付きの割り当ては pool から取り除く）
+    let mut k = 0;
     for &i in &hidden {
         let h = &opp.hand[i];
         let Some(hint) = &h.drawn_by else { continue };
@@ -327,24 +322,8 @@ pub fn determinize_with_belief(
             let c = pool.remove(picked_idx);
             assigned.push((opp.hand[i].iid, c));
         }
-        // pool の残りは山札・hidden_discards に順番通り入れる（既にシャッフル済み）
-        let mut k = 0;
-        for i in 0..s.players[o].hand.len() {
-            let iid = s.players[o].hand[i].iid;
-            if let Some(&(_, c)) = assigned.iter().find(|(x, _)| *x == iid) {
-                let h = s.new_hand_card(c, Some(iid));
-                s.players[o].hand.make_mut()[i] = h;
-            }
-        }
-        for r in s.players[o].deck.make_mut().iter_mut() {
-            r.card = pool[k];
-            k += 1;
-        }
-        if !s.players[o].hidden_discards.is_empty() {
-            s.players[o].hidden_discards = pool[k..].to_vec().into();
-        }
     } else {
-        let mut k = 0;
+        // 残りの伏せた手札に pool の先頭から順に割り当てる（使った枚数を k に数える）
         for &i in &hidden {
             let iid = opp.hand[i].iid;
             if !assigned.iter().any(|(x, _)| *x == iid) {
@@ -352,21 +331,22 @@ pub fn determinize_with_belief(
                 k += 1;
             }
         }
-        for i in 0..s.players[o].hand.len() {
-            let iid = s.players[o].hand[i].iid;
-            if let Some(&(_, c)) = assigned.iter().find(|(x, _)| *x == iid) {
-                let h = s.new_hand_card(c, Some(iid));
-                s.players[o].hand.make_mut()[i] = h;
-            }
+    }
+    for i in 0..s.players[o].hand.len() {
+        let iid = s.players[o].hand[i].iid;
+        if let Some(&(_, c)) = assigned.iter().find(|(x, _)| *x == iid) {
+            let h = s.new_hand_card(c, Some(iid));
+            s.players[o].hand.make_mut()[i] = h;
         }
-        for r in s.players[o].deck.make_mut().iter_mut() {
-            r.card = pool[k];
-            k += 1;
-        }
-        // 残りは、相手にはどれか分からない捨てたカード
-        if !s.players[o].hidden_discards.is_empty() {
-            s.players[o].hidden_discards = pool[k..].to_vec().into();
-        }
+    }
+    // pool の残りは山札・hidden_discards に順番通り入れる（既にシャッフル済み）
+    for r in s.players[o].deck.make_mut().iter_mut() {
+        r.card = pool[k];
+        k += 1;
+    }
+    // 残りは、相手にはどれか分からない捨てたカード
+    if !s.players[o].hidden_discards.is_empty() {
+        s.players[o].hidden_discards = pool[k..].to_vec().into();
     }
     // 山札に戻った相手のカードの状態も、伏せた手札と同じく作り直したものとみなす
     s.players[o].deck_kept.clear();

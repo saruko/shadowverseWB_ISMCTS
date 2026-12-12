@@ -633,6 +633,16 @@ describe("第9弾", () => {
     expect(names(t, me)).toEqual(["没入の実験体"]);
   });
 
+  it("融合: 融合先は相手に公開され、素材は公開されない", () => {
+    const { s, me } = setup();
+    const host = toHand(s, me, "恍惚の才媛");
+    const m = toHand(s, me, "クレイゴーレム");
+    expect(s.players[me].hand.find((h) => h.iid === host)?.revealed).toBe(false);
+    const t = applyAction(s, { type: "fuse", host, materials: [m] });
+    expect(t.players[me].hand.find((h) => h.iid === host)?.revealed).toBe(true);
+    expect(t.players[me].hand.some((h) => h.iid === m)).toBe(false);
+  });
+
   it("万術の咎人・セフィー: クレストで実験体が出たとき、自分のターンごとに1回疾走", () => {
     const { s, me } = setup({ turn: 8 });
     ready(s, me);

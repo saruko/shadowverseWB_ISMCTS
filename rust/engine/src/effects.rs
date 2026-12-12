@@ -640,7 +640,16 @@ pub fn eval_cond(s: &GameState, ctx: &Ctx, c: &Condition) -> bool {
         Condition::MaxPp { at_least } => pl.max_pp >= *at_least,
         Condition::Not { cond } => !eval_cond(s, ctx, cond),
         Condition::Ultimate { at_least } => gauge(s, ctx) >= *at_least,
-        Condition::Link { at_least } => pl.ext.entered.len() as i32 >= *at_least,
+        Condition::Link { at_least } => {
+            // プレイしたフォロワー自身のファンファーレはプレイする前の数で判定する（自分も、ファンファーレで先に出したものも数えない）
+            let before = ctx.var(data().var_link_before_play);
+            let n = if before > 0 {
+                before - 1
+            } else {
+                pl.ext.entered.len() as i32
+            };
+            n >= *at_least
+        }
         Condition::LeaderHpAtMost { side, value } => {
             let (ps, n) = side_players(s, ctx, *side);
             ps[..n].iter().all(|&p| s.players[p].leader_hp <= *value)
@@ -3150,9 +3159,7 @@ fn transform(s: &mut GameState, id: Iid, cid: CardIdx) {
         let old = &s.players[q].board[i];
         fresh.iid = old.iid;
         fresh.order = old.order;
-        if fresh.is_follower && old.is_follower {
-            fresh.entered_turn = old.entered_turn;
-        }
+        // 変身したフォロワーは場に出たばかりのフォロワーとして扱う（entered_turn は new_board_card の今のターンのまま。docs/rules.md 11章）
         s.players[q].board.make_mut()[i] = fresh;
         return;
     }

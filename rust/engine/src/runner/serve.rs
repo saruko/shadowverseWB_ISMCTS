@@ -6,13 +6,15 @@
 //!
 //! リクエスト（1 行 1 JSON）:
 //!   {"cmd":"ping"}
+//!   {"cmd":"create","decks":[[<カードID>…],[<カードID>…]],"seed":<u32?>}（試合を作る。マリガン前の局面を返す）
 //!   {"cmd":"legal","state":<GameState>}
 //!   {"cmd":"apply","state":<GameState>,"action":<Action>}
 //!   {"cmd":"think","state":<GameState>,"seed":<u32?>,"topK":<usize?>,"includeRoots":<bool?>}
 
 use crate::ai::search::{ScoreParts, SearchAgent};
 use crate::ai::{Agent, Rng};
-use crate::game::acting_player;
+use crate::data::{data, CardIdx};
+use crate::game::{acting_player, create_game};
 use crate::json::Json;
 use crate::runner::options::compare_options;
 use crate::state::Action;
@@ -76,6 +78,35 @@ fn dispatch(agent: &mut SearchAgent, default_seed: u32, req: &Json) -> Result<Js
             ("ok".into(), Json::Bool(true)),
             ("cmd".into(), Json::Str("ping".into())),
         ])),
+        "create" => {
+            let Some(Json::Arr(decks)) = req.get("decks") else {
+                return Err("create には decks（2 つのカードIDの配列）が必要です".into());
+            };
+            let ids = |d: &Json| -> Result<Vec<CardIdx>, String> {
+                let Json::Arr(xs) = d else {
+                    return Err("decks の要素はカードIDの配列".into());
+                };
+                xs.iter()
+                    .map(|x| match x {
+                        Json::Str(id) => data()
+                            .card_by_id
+                            .get(id)
+                            .copied()
+                            .ok_or_else(|| format!("未知のカードID: {id}")),
+                        _ => Err(format!("カードIDは文字列: {}", x.stringify())),
+                    })
+                    .collect()
+            };
+            let [d0, d1] = decks.as_slice() else {
+                return Err("decks は 2 つ".into());
+            };
+            let (d0, d1) = (ids(d0)?, ids(d1)?);
+            let st = create_game([&d0, &d1], req_u32(req, "seed", default_seed)?);
+            Ok(Json::Obj(vec![
+                ("ok".into(), Json::Bool(true)),
+                ("state".into(), state_to_json(&st)),
+            ]))
+        }
         "legal" => {
             let st_json = req
                 .get("state")

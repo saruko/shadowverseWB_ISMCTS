@@ -212,6 +212,7 @@ npm run yardstick -- fingerprint [--ref classic|strong|bot]
 
 ```sh
 npm run svwb -- golden [write] [組…]                     # ゴールデンテスト（write で保存し直す）
+npm run svwb -- golden rules                             # ルールの指紋（自己対戦の記録の "rules"）
 npm run svwb -- dump <試合> <手番> [--random-decks] [--json]  # ランダムな試合のその手番の局面
 npm run svwb -- bench [試合数 2000]                       # 速さの計測
 npm run svwb -- ai-play [試合数 14] [最初の試合 0] [search|rhino|rhino-lethal]  # AI どうしの試合の時間を測る
@@ -222,7 +223,7 @@ npm run svwb -- meta …                                  # npm run meta と同�
 npm run svwb -- mulligan-compare [--games 50] [--start 0] [--seed 1] [--a '{"mulligan":"sample"}'] [--b '{}'] [--opp '{}'] [--decks <デッキ>,…]
 npm run svwb -- td selfplay --model m.json --out d.jsonl [--games 100] [--start 0] [--eps 0.1] [--opp greedy|beam]
                 [--sampling classic|default] [--iv 0] [--ivZone hand|board|both|drawn] [--cmp 0] [--rollouts 8] [--board 1] [--check 0]
-                [--decks <デッキ>,…] [--vs <デッキ>]
+                [--decks <デッキ>,…] [--vs <デッキ>] [--etCheck <etbin>]
 npm run svwb -- mine --games N --out 結果.jsonl [--start 0] [--decks <デッキ>,…] [--shallow '<設定>'] [--deep '<設定>']
 npm run svwb -- lethal-bench collect --games N --out 問題.jsonl [--start 0] [--decks <デッキ>,…] [--play '<設定>'] [--states 200000]
 npm run svwb -- lethal-bench solve --in 問題.jsonl [--opts '<設定>'] [--fail 解けなかった問題.jsonl]
@@ -232,8 +233,13 @@ npm run svwb -- lethal-bench solve --in 問題.jsonl [--opts '<設定>'] [--fail
 - `td selfplay`: TD 学習の自己対戦。各引数の意味は `rust/engine/src/runner/td.rs` の先頭。
   `--decks` で、比較用の 7 デッキの代わりに並べたデッキ（デフォルトデッキの名前かデッキのテキストファイル）の全組を回す（例: `rust/engine/td-pool/royal-counter/*.txt`）。
   `--ivZone drawn` は、カードを引いた瞬間に手札から抜いて最後まで打つ介入（`td ivcheck` で「（引いたとき）」の行。デッキに 1 枚入れる価値に近い）。
-  `--vs <デッキ>` で、どの試合も片方をそのデッキにし、もう片方（挑戦する側）だけ並べたデッキを回して、介入も挑戦する側だけにする（特定の相手との試合でのカードの価値を測る用）
+  `--vs <デッキ>` で、どの試合も片方をそのデッキにし、もう片方（挑戦する側）だけ並べたデッキを回して、介入も挑戦する側だけにする（特定の相手との試合でのカードの価値を測る用）。
+  `--etCheck <.etbin>`（2026-12-12）で、各局面に Entity Transformer の推論の補正の値（`"ze"`）と Policy のロジット（`"zp"`）も書く。
+  `python -m unittest scripts/test_entity_parity.py`（リポジトリの直下で。torch とビルドした svwb が要る。svwb の場所は `SVWB_BIN`）が、
+  学習側（`scripts/entity_transformer.py`）が記録から作る特徴量で同じ値になるかを確かめる。Entity Transformer の特徴量を変えたら流す
 - `mine`: 悪手の候補を拾う（2026-12-11）。compare と同じ組み方で `--shallow`（既定 `{}`）どうしの試合を打ち、各ターンの最初の手番の局面で、`--shallow` と `--deep`（既定は引き直し 24 回・ビームの幅 256・読み直す手 8・相手のターンを読む幅 32）の「AI の考え」を同じシードで出して、1 局面 1 行の JSON Lines に書く。`gap` は deep から見た「deep の手の値 − shallow の手の値」（deep が shallow の手を読み直していなければ null で `shallowUnread`）。最初の手が違う局面だけ局面の JSON と両者の並びを書く。`deepLethal` が true で `shallowLethal` が false なら、shallow はリーサルを逃している。think は MCTS を使わないので、deep に `mcts` は効かない。本体は `rust/engine/src/runner/mine.rs`
+- `golden rules`: ルールの指紋（2026-12-12）。ローテーションのカードのランダムなデッキとランダムな手の 40 試合の局面のハッシュで、カードの能力・エンジンのルールを直すと変わり、AI を変えても変わらない。`td selfplay` は各行に `"rules"` として書き、`scripts/td_train_gpu.py`・`scripts/entity_transformer.py` は違う指紋の記録が混ざると止まる（`--rules <指紋>` を渡せば、その指紋の記録だけを受け付ける）。2026-12-12 より前の記録には無い（「指紋なし」として 1 種類に数える）
+- `serve`: 常駐の思考サーバー（JSON Lines。`ping`・`create`・`legal`・`apply`・`think`。要求の形は `rust/engine/src/runner/serve.rs` の先頭）。`create`（2026-12-12）はカードIDの配列 2 つから試合を作る（状態トラッカー・`scripts/swbrl_arena.py` 用）
 - `lethal-bench`: リーサルの問題集（2026-12-11）。`collect` は compare と同じ組み方で `--play`（既定 `{}`）どうしの試合を打ち、各ターンの最初の局面で、乱数に依らない手だけの全探索（局面数の上限 `--states`）が相手を倒しきる手順を見つけた局面を、1 問 1 行（局面の JSON・全探索の手順）で書く。`solve` は問題ごとに `--opts` の探索 AI でそのターンを打ち、ターンの終わりまでに勝った割合（リーサルを取れた割合）を出す。問題集のファイルを固定すれば AI の版どうしを同じ問題で比べられる（カードの能力が変わったら集め直す）。本体は `rust/engine/src/runner/lethal_bench.rs`
 
 ## td

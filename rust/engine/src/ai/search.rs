@@ -744,21 +744,22 @@ fn turn_end_bests<'a>(
     (pl, terminals, best_by_first)
 }
 
-/// plan_turn（相手のターンを読まない）の並びのうち点数が最も高いもの（同じなら先のもの）の、最後の手とその後の局面。
-/// 並びの局面は打ち直して作るので、使うものだけを作る
+/// plan_turn（相手のターンを読まない）の並びのうち点数が最も高いもの（同じなら先のもの）の、最初の手と最後の局面。
+/// 最初の手が EndTurn なのは何もせずにターンを終える並びだけ（EndTurn を手として並びに残すのは深さ 1 だけ）で、そのとき局面は root。
+/// 最後の局面は終局面に残っているので、並びを打ち直さない
 fn best_plan_last(
     root: &Rc<GameState>,
     p: PlayerIndex,
     env: &Env,
 ) -> Option<(Action, Rc<GameState>)> {
-    let (pl, terminals, bests) = turn_end_bests(root, p, env);
+    let (_, terminals, bests) = turn_end_bests(root, p, env);
     let mut best: Option<usize> = None;
     for &(_, i) in &bests {
         if best.is_none_or(|b| terminals[i].value > terminals[b].value) {
             best = Some(i);
         }
     }
-    best.and_then(|i| pl.steps_of(terminals[i].path).pop())
+    best.map(|i| (terminals[i].first.clone(), terminals[i].state.clone()))
 }
 
 /// plan_turn（相手のターンを読まない）の並びの点数の最大（並びが無ければ None）
@@ -938,12 +939,13 @@ pub fn plan_turn_traced(
         };
         // 選ぶときの値は、読み直した点数にターン末の点数を混ぜたもの（考えの表示の内訳は読み直した点数のまま）
         let read_value = value;
-        let end_v = if opts.leaf_extra_eval.is_some() && node.state.phase != Phase::Ended {
-            pl.end_score_leaf(&node.state)
-        } else {
-            node.value
-        };
+        // ターン末の点数（leaf_extra_eval があれば高精度モデルで再評価）は混ぜるときだけ求める
         let value = if opts.rescore_mix > 0.0 && node.state.phase != Phase::Ended {
+            let end_v = if opts.leaf_extra_eval.is_some() {
+                pl.end_score_leaf(&node.state)
+            } else {
+                node.value
+            };
             (1.0 - opts.rescore_mix) * value + opts.rescore_mix * end_v
         } else {
             value
@@ -1158,19 +1160,37 @@ fn plan_turn_mcts(
     // Pointer Policy Head 付き EntityNet が設定されていれば、1 手目の行動確率を prior へ混合
     if let Some(pnet) = &opts.policy_prior {
         if opts.policy_prior_mix > 0.0 && pnet.has_policy() {
-            let first_actions: Vec<Action> =
-                cands.iter().map(|&i| terminals[i].first.clone()).collect();
-            if let Some(logits) = pnet.score_actions(root, p, ValuePhase::After, &first_actions) {
+            // 同じ 1 手目を持つ候補が複数あっても、softmax は異なる 1 手目ごとに 1 回だけ取り、
+            // その手の確率を候補の数で等分する（重複した手の確率が水増しされないように）
+            let mut uniq: Vec<Action> = Vec::new();
+            let cand_u: Vec<usize> = cands
+                .iter()
+                .map(|&i| {
+                    let a = &terminals[i].first;
+                    match uniq.iter().position(|x| x == a) {
+                        Some(u) => u,
+                        None => {
+                            uniq.push(a.clone());
+                            uniq.len() - 1
+                        }
+                    }
+                })
+                .collect();
+            if let Some(logits) = pnet.score_actions(root, p, ValuePhase::After, &uniq) {
                 let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut pol_p: Vec<f64> = logits
+                let pol_u: Vec<f64> = logits
                     .iter()
                     .map(|&l| ((l - max_l) as f64).clamp(-30.0, 0.0).exp())
                     .collect();
-                let pol_sum: f64 = pol_p.iter().sum::<f64>().max(1e-12);
+                let pol_sum: f64 = pol_u.iter().sum::<f64>().max(1e-12);
+                let mut n_u = vec![0usize; uniq.len()];
+                for &u in &cand_u {
+                    n_u[u] += 1;
+                }
                 let mix = opts.policy_prior_mix.clamp(0.0, 1.0);
-                for (pr, pp) in priors.iter_mut().zip(pol_p.iter_mut()) {
-                    *pp /= pol_sum;
-                    *pr = (1.0 - mix) * *pr + mix * *pp;
+                for (pr, &u) in priors.iter_mut().zip(&cand_u) {
+                    let pp = pol_u[u] / pol_sum / n_u[u] as f64;
+                    *pr = (1.0 - mix) * *pr + mix * pp;
                 }
             }
         }

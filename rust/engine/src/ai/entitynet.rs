@@ -132,6 +132,8 @@ struct WorkBuf {
     pol_q: Vec<f32>,    // [d_head]
     pol_k: Vec<f32>,    // [d_head]
     pol_h: Vec<f32>,    // [d]
+    /// 山札・墓地のサマリーに入れるカードの語彙の添字
+    sum_ids: Vec<usize>,
 }
 
 thread_local! {
@@ -595,26 +597,27 @@ impl EntityNet {
                 }
                 *l_act += 1;
             };
-        let deck_ids: Vec<usize> = me
-            .deck
-            .iter()
-            .map(|c| self.vocab_card[c.card as usize])
-            .collect();
-        push_summary(&mut l_act, &mut buf.x, ZONE_MY_DECK_SUM, &deck_ids);
-        let my_grave_ids: Vec<usize> = me
-            .graveyard_followers
-            .iter()
-            .chain(me.destroyed_amulets.iter())
-            .map(|&c| self.vocab_card[c as usize])
-            .collect();
-        push_summary(&mut l_act, &mut buf.x, ZONE_MY_GRAVE_SUM, &my_grave_ids);
-        let opp_grave_ids: Vec<usize> = opp
-            .graveyard_followers
-            .iter()
-            .chain(opp.destroyed_amulets.iter())
-            .map(|&c| self.vocab_card[c as usize])
-            .collect();
-        push_summary(&mut l_act, &mut buf.x, ZONE_OPP_GRAVE_SUM, &opp_grave_ids);
+        // 添字の並びは使い回しのバッファに作る（推論のたびに確保しない）
+        buf.sum_ids.clear();
+        buf.sum_ids
+            .extend(me.deck.iter().map(|c| self.vocab_card[c.card as usize]));
+        push_summary(&mut l_act, &mut buf.x, ZONE_MY_DECK_SUM, &buf.sum_ids);
+        buf.sum_ids.clear();
+        buf.sum_ids.extend(
+            me.graveyard_followers
+                .iter()
+                .chain(me.destroyed_amulets.iter())
+                .map(|&c| self.vocab_card[c as usize]),
+        );
+        push_summary(&mut l_act, &mut buf.x, ZONE_MY_GRAVE_SUM, &buf.sum_ids);
+        buf.sum_ids.clear();
+        buf.sum_ids.extend(
+            opp.graveyard_followers
+                .iter()
+                .chain(opp.destroyed_amulets.iter())
+                .map(|&c| self.vocab_card[c as usize]),
+        );
+        push_summary(&mut l_act, &mut buf.x, ZONE_OPP_GRAVE_SUM, &buf.sum_ids);
 
         // 3. in_norm
         buf.normed.resize(l_act * d, 0.0);

@@ -54,11 +54,13 @@ pub const STRONG_VERSION: u32 = 2;
 /// 強い相手どうしの決まった試合の手順のハッシュ
 pub const STRONG_FINGERPRINT: &str = "8492c675";
 
-/// 凍結 bot の物差しの版（2: 2026-11-26 の能力調整（6 枚）で相手の手が変わった。デッキ・重みは 1 と同じ。2026-12-11）
-pub const BOT_VERSION: u32 = 2;
+/// 凍結 bot の物差しの版（2: 2026-11-26 の能力調整（6 枚）で相手の手が変わった。デッキ・重みは 1 と同じ。2026-12-11。
+/// 3: 連携の判定と変身後の攻撃のルールの修正と、融合先の公開（docs/rules.md、2026-12-12）で相手の手が変わった）
+pub const BOT_VERSION: u32 = 3;
 
-/// 凍結 bot どうしの決まった試合の手順のハッシュ（版 1 は 1cc64184）
-pub const BOT_FINGERPRINT: &str = "df235da4";
+/// 凍結 bot どうしの決まった試合の手順のハッシュ（版 1 は 1cc64184、版 2 は df235da4。
+/// 版 3 は融合先の公開を入れる前に一度 bf4a9d16 と書いたが、版 3 の行を測る前に書き直した）
+pub const BOT_FINGERPRINT: &str = "e2684528";
 
 /// 凍結 bot の重み（2026-12-05 の DEFAULT_WEIGHTS と data/ai-weights.json を書き写したもの）
 const BOT_WEIGHTS: &str = include_str!("../../yardstick/bot-1-weights.json");

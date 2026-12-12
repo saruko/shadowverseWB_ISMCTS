@@ -1,6 +1,7 @@
 //! svwb: エンジンと AI の確認・計測、自己対戦（npm run svwb -- … で呼べる）
 //!
 //!   svwb golden [write] [組…]  決まった試合の結果を tests/golden/ に保存したものと比べる（write なら保存し直す。src/golden.rs）
+//!   svwb golden rules          ルールの指紋（自己対戦の記録の "rules"。src/golden.rs の rules_fingerprint）
 //!   svwb dump <game> <step> [--random-decks] [--json]  その試合のその手番の正規化した文字列（--json なら局面の JSON）を表示する
 //!   svwb coverage [games] [--random-decks]    実行された効果の種類を数える（--features coverage でビルド）
 //!   svwb bench [games]         速さの計測（ランダムな試合の 1 手と、局面ごとに全ての合法手を試す 1 手）
@@ -113,6 +114,9 @@ fn main() {
             for (k, n) in v {
                 println!("{k}\t{n}");
             }
+        }
+        Some("golden") if args.get(1).map(|a| a == "rules").unwrap_or(false) => {
+            println!("{}", svwb_engine::golden::rules_fingerprint());
         }
         Some("golden") => {
             // svwb golden write [組…]: 保存し直す。svwb golden [組…]: 保存したものと比べる

@@ -166,6 +166,34 @@ class Dataset:
     weight: np.ndarray    # float32, len = N
     n_games: int
     n_iv_pairs: int
+    rules: str = "指紋なし"  # 記録のルールの指紋（RulesCheck が確かめた 1 種類。キャッシュにも保存する）
+
+
+class RulesCheck:
+    """自己対戦の記録のルールの指紋（各行の "rules"。`svwb golden rules`）が 1 種類だけかを確かめる。
+    カードの能力・エンジンを直す前と後の記録を混ぜて学ばないため。expected を渡せばそれとも比べる"""
+
+    def __init__(self, expected: str | None = None) -> None:
+        self.expected = expected
+        self.seen: set[str] = set()
+
+    def __call__(self, r: dict, path: str) -> None:
+        fp = r.get("rules", "指紋なし")  # 2026-12-12 より前の記録には無い
+        if self.expected is not None and fp != self.expected:
+            raise ValueError(f"{path} のルールの指紋は {fp} で、--rules {self.expected} と違います（ルールを直す前の自己対戦の記録）")
+        self.seen.add(fp)
+        if len(self.seen) > 1:
+            raise ValueError(f"違うルールの自己対戦の記録が混ざっています: {', '.join(sorted(self.seen))}（{path}）")
+
+    def fingerprint(self) -> str:
+        """確かめた記録のルールの指紋（記録が無ければ "指紋なし"）"""
+        return next(iter(self.seen), "指紋なし")
+
+
+def check_dataset_rules(d: "Dataset", expected: str | None, src: str) -> None:
+    """キャッシュから読んだデータも含め、記録のルールの指紋が --rules と一致するかを確かめる"""
+    if expected is not None and d.rules != expected:
+        raise ValueError(f"{src} のルールの指紋は {d.rules} で、--rules {expected} と違います（ルールを直す前の自己対戦の記録）")
 
 
 def expand_data_files(spec: str) -> list[str]:
@@ -193,8 +221,10 @@ def load_data(
     focus_deck: str | None = None,
     focus_weight: float = 1.0,
     focus_only: bool = False,
+    rules: str | None = None,
 ) -> Dataset:
     """svwb td selfplay が出力した JSONL を CSR 形式の NumPy 配列に読み込む。"""
+    rules_check = RulesCheck(rules)
     off_list: list[int] = [0]
     idx_chunks: list[np.ndarray] = []
     val_chunks: list[np.ndarray] = []
@@ -218,6 +248,7 @@ def load_data(
                 if not line:
                     continue
                 r = json.loads(line)
+                rules_check(r, path)
                 if "cmp" in r:
                     continue
                 iv = r.get("iv")
@@ -288,6 +319,7 @@ def load_data(
         weight=np.asarray(weight_list, dtype=np.float32),
         n_games=n_games,
         n_iv_pairs=n_iv_pairs,
+        rules=rules_check.fingerprint(),
     )
 
 
@@ -340,6 +372,7 @@ def save_dataset_cache(path: str, d: Dataset, fingerprint: str) -> None:
         weight=d.weight,
         meta=np.asarray([d.n_games, d.n_iv_pairs], dtype=np.int64),
         fingerprint=np.asarray([fingerprint]),
+        rules=np.asarray([d.rules]),
     )
 
 
@@ -368,6 +401,8 @@ def load_dataset_cache(path: str, expected_fp: str | None = None) -> Dataset | N
             weight=np.array(z["weight"], dtype=np.float32, copy=False),
             n_games=int(meta[0]),
             n_iv_pairs=int(meta[1]),
+            # ルールの指紋を保存する前のキャッシュには無い
+            rules=str(z["rules"][0]) if "rules" in z else "指紋なし",
         )
     except Exception:
         return None
@@ -558,6 +593,42 @@ def gather_batch(
     return idx_t, val_t, off_t, s_t
 
 
+def iter_epoch_batches(
+    d: Dataset,
+    gpu_d: GpuDataset | None,
+    perm: np.ndarray,
+    targets: np.ndarray,
+    targets_g: torch.Tensor | None,
+    batch: int,
+    device: torch.device,
+):
+    """1 エポック分のミニバッチ (idx, val, off, s, 目標, 重み) を perm の順に返す。
+    GPU 常駐ならエポック分をまとめて GPU 上で詰めてから切り出し、そうでなければ CSR から都度切り出す"""
+    if gpu_d is not None and targets_g is not None:
+        perm_g = torch.from_numpy(perm).to(device)
+        ep_idx, ep_val, ep_off_g, ep_off_np, ep_s, ep_tgt, ep_w = pack_epoch_gpu(gpu_d, perm_g, targets_g)
+        n_perm = len(perm)
+        for b0 in range(0, n_perm, batch):
+            b1 = min(n_perm, b0 + batch)
+            p0 = int(ep_off_np[b0])
+            p1 = int(ep_off_np[b1])
+            yield (
+                ep_idx[p0:p1],
+                ep_val[p0:p1],
+                ep_off_g[b0:b1] - p0,
+                ep_s[b0:b1],
+                ep_tgt[b0:b1],
+                ep_w[b0:b1],
+            )
+        return
+    for b0 in range(0, len(perm), batch):
+        batch_ids = perm[b0 : b0 + batch]
+        idx_t, val_t, off_t, s_t = gather_batch(d, batch_ids, device)
+        tgt_t = torch.from_numpy(targets[batch_ids]).to(device, non_blocking=True)
+        w_t = torch.from_numpy(d.weight[batch_ids]).to(device, non_blocking=True)
+        yield idx_t, val_t, off_t, s_t, tgt_t, w_t
+
+
 @torch.no_grad()
 def predict_all(
     model: nn.Module,
@@ -593,7 +664,8 @@ def predict_all(
 
 
 def lambda_returns(d: Dataset, v: np.ndarray, lam: float) -> np.ndarray:
-    """TD(λ) 収益を計算する（scripts/td-main.ts と完全一致）。"""
+    """TD(λ) 収益を計算する（scripts/td-main.ts と完全一致）。
+    NumPy でまとめて求める形（鎖の段ごと）も試したが、450 万局面で約 4 秒と、この逆順のループと同じ速さだった（2026-12-12）"""
     n = len(v)
     g = np.zeros(n, dtype=np.float32)
     next_idx = d.next_idx
@@ -704,6 +776,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     p.add_argument("--cache", default=None, help="CSR データセットのバイナリキャッシュ (.npz) のパス")
+    p.add_argument("--rules", default=None, help="自己対戦の記録のルールの指紋がこれと一致することを確かめる（svwb golden rules）")
     p.add_argument("--gpu-resident", choices=["auto", "on", "off"], default="auto", help="CSR 配列を GPU VRAM に常駐させるか")
     p.add_argument("--amp", action="store_true", help="CUDA で bfloat16 混合精度 (AMP) を有効にする")
     p.add_argument("--compile", action="store_true", help="torch.compile でモデルを最適化する")
@@ -772,6 +845,9 @@ def main() -> int:
         )
         if args.cache:
             d = load_dataset_cache(args.cache, expected_fp=fp)
+            # ルールの指紋が --rules と違うキャッシュ（指紋を保存する前のものを含む）は使わず、記録から読み直して確かめる
+            if d is not None and args.rules is not None and d.rules != args.rules:
+                d = None
             if d is not None:
                 cache_hit = True
         if d is None:
@@ -784,10 +860,12 @@ def main() -> int:
                 focus_deck=args.focus_deck,
                 focus_weight=args.focus_weight,
                 focus_only=args.focus_only,
+                rules=args.rules,
             )
             if args.cache and fp is not None:
                 save_dataset_cache(args.cache, d, fp)
                 print(f"キャッシュを書き出しました: {args.cache}", flush=True)
+    check_dataset_rules(d, args.rules, (args.cache or files[0]) if cache_hit else "自己対戦の記録")
     n = len(d.s)
     n_hold = int(d.holdout.sum())
     n_exp = int(d.explored.sum())
@@ -823,7 +901,7 @@ def main() -> int:
     anchor_params: list[tuple[nn.Parameter, torch.Tensor]] = []
     if args.anchor_l2 > 0.0:
         for name, param in model.named_parameters():
-            if param.requires_grad and name in ("w1", "w2") or name.endswith(".weight"):
+            if param.requires_grad and (name in ("w1", "w2") or name.endswith(".weight")):
                 anchor_params.append((param, param.detach().clone()))
 
     # weight decay は w1・追加層の weight・w2 のみ（td-main.ts と同じ）
@@ -855,92 +933,50 @@ def main() -> int:
 
     # 予測（TD 目標・確かめ用の損失のもと）は bf16 にしない（精度が 3 桁ほどに落ちる。速くなる分も小さい）。--amp は学習の順伝播・逆伝播だけ
     v0 = predict_all(run_model, d, device, gpu_d=gpu_d, use_amp=False)
-    report("学習前", d, v0, lambda_returns(d, v0, args.lam))
+    # エポック末の予測と TD 目標は、そのまま次のエポックの目標に使う（重みが同じなので作り直さない）
+    targets = lambda_returns(d, v0, args.lam)
+    report("学習前", d, v0, targets)
     best_loss = holdout_loss(d, v0, best_on)
     best_epoch = 0
     best_state = clone_state(model) if args.best != 0 else None
 
     for epoch in range(args.epochs):
         ep_t0 = time.perf_counter()
-        v_cur = v0 if epoch == 0 else predict_all(run_model, d, device, gpu_d=gpu_d, use_amp=False)
-        targets = lambda_returns(d, v_cur, args.lam)
         targets_g = torch.from_numpy(targets).to(device) if gpu_d is not None else None
 
         perm = rng.permutation(train_idx)
         run_model.train()
         loss_sum_t = torch.zeros((), dtype=torch.float64, device=device)
 
-        if gpu_d is not None and targets_g is not None:
-            perm_g = torch.from_numpy(perm).to(device)
-            ep_idx, ep_val, ep_off_g, ep_off_np, ep_s, ep_tgt, ep_w = pack_epoch_gpu(
-                gpu_d, perm_g, targets_g
-            )
-            n_perm = len(perm)
-            for b0 in range(0, n_perm, args.batch):
-                b1 = min(n_perm, b0 + args.batch)
-                p0 = int(ep_off_np[b0])
-                p1 = int(ep_off_np[b1])
-                idx_t = ep_idx[p0:p1]
-                val_t = ep_val[p0:p1]
-                off_t = ep_off_g[b0:b1] - p0
-                s_t = ep_s[b0:b1]
-                tgt_t = ep_tgt[b0:b1]
-                w_t = ep_w[b0:b1]
+        for idx_t, val_t, off_t, s_t, tgt_t, w_t in iter_epoch_batches(
+            d, gpu_d, perm, targets, targets_g, args.batch, device
+        ):
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                logits = run_model(idx_t, val_t, off_t, s_t)
+                bce = F.binary_cross_entropy_with_logits(logits, tgt_t, reduction="none")
+                loss = (w_t * bce).mean()
 
-                optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    logits = run_model(idx_t, val_t, off_t, s_t)
-                    bce = F.binary_cross_entropy_with_logits(logits, tgt_t, reduction="none")
-                    loss = (w_t * bce).mean()
+                if args.anchor_l2 > 0.0:
+                    reg = torch.zeros((), device=device)
+                    for param, init_val in anchor_params:
+                        reg = reg + ((param - init_val) ** 2).sum()
+                    loss = loss + 0.5 * args.anchor_l2 * reg
 
-                    if args.anchor_l2 > 0.0:
-                        reg = torch.zeros((), device=device)
-                        for param, init_val in anchor_params:
-                            reg = reg + ((param - init_val) ** 2).sum()
-                        loss = loss + 0.5 * args.anchor_l2 * reg
+            loss.backward()
+            optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
 
-                loss.backward()
-                optimizer.step()
-                if scheduler is not None:
-                    scheduler.step()
+            # td-main.ts と同じく a の下限を 0.005 に制限（GPU 同期なしで実行）
+            with torch.no_grad():
+                model.a.clamp_(min=0.005)
 
-                with torch.no_grad():
-                    model.a.clamp_(min=0.005)
-
-                loss_sum_t += bce.detach().sum(dtype=torch.float64)
-            del ep_idx, ep_val, ep_off_g, ep_s, ep_tgt, ep_w
-        else:
-            for b0 in range(0, len(perm), args.batch):
-                batch_ids = perm[b0 : b0 + args.batch]
-                idx_t, val_t, off_t, s_t = gather_batch(d, batch_ids, device)
-                tgt_t = torch.from_numpy(targets[batch_ids]).to(device, non_blocking=True)
-                w_t = torch.from_numpy(d.weight[batch_ids]).to(device, non_blocking=True)
-
-                optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    logits = run_model(idx_t, val_t, off_t, s_t)
-                    bce = F.binary_cross_entropy_with_logits(logits, tgt_t, reduction="none")
-                    loss = (w_t * bce).mean()
-
-                    if args.anchor_l2 > 0.0:
-                        reg = torch.zeros((), device=device)
-                        for param, init_val in anchor_params:
-                            reg = reg + ((param - init_val) ** 2).sum()
-                        loss = loss + 0.5 * args.anchor_l2 * reg
-
-                loss.backward()
-                optimizer.step()
-                if scheduler is not None:
-                    scheduler.step()
-
-                # td-main.ts と同じく a の下限を 0.005 に制限（GPU 同期なしで実行）
-                with torch.no_grad():
-                    model.a.clamp_(min=0.005)
-
-                loss_sum_t += bce.detach().sum(dtype=torch.float64)
+            loss_sum_t += bce.detach().sum(dtype=torch.float64)
 
         loss_sum = float(loss_sum_t.item())
         v_ep = predict_all(run_model, d, device, gpu_d=gpu_d, use_amp=False)
+        targets = lambda_returns(d, v_ep, args.lam)
         ep_sec = time.perf_counter() - ep_t0
         cur_lr = optimizer.param_groups[0]["lr"]
         report(
@@ -948,7 +984,7 @@ def main() -> int:
             f"a {model.a.item():.4f}、c {model.c.item():.3f}、lr {cur_lr:.2e}、{ep_sec:.1f}s）",
             d,
             v_ep,
-            lambda_returns(d, v_ep, args.lam),
+            targets,
         )
         hl = holdout_loss(d, v_ep, best_on)
         if args.best != 0 and hl < best_loss:

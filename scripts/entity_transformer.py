@@ -18,12 +18,13 @@ from __future__ import annotations
 import argparse
 import functools
 import glob
+import hashlib
 import json
 import math
 import os
 import struct
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 
 import numpy as np
@@ -34,6 +35,7 @@ import torch.nn.functional as F
 from td_train_gpu import (
     PHASE_OF,
     RES_ZONES,
+    RulesCheck,
     auc_np,
     bce_np,
     expand_data_files,
@@ -519,6 +521,101 @@ class EntityDataset:
     n_belief_samples: int
     n_games: int
     n_iv_pairs: int
+    rules: str = "指紋なし"  # 記録のルールの指紋（RulesCheck が確かめた 1 種類。キャッシュにも保存する）
+    # 推論の値（svwb td selfplay --etCheck の "ze"・"zp"）のある局面だけ（無ければ None）。
+    # scripts/test_entity_parity.py が、記録から作った特徴量で同じ値になるかを確かめる
+    check_idx: np.ndarray | None = None  # int64, [K] 局面の添字
+    check_z: np.ndarray | None = None    # float32, [K] 推論の補正の値（評価の点数の単位）
+    check_p: np.ndarray | None = None    # float32, [K, MAX_POLICY_ACTIONS] 推論の Policy のロジット（無い所は NaN）
+
+
+def entity_cache_fingerprint(files: list[str], meta: dict[str, Any]) -> str:
+    """ソースファイル群・読み込み条件・このスクリプトの中身からキャッシュの指紋を作る
+    （特徴量の作り方を変えたら古いキャッシュを使わないよう、スクリプトの中身も含める）"""
+    h = hashlib.sha256()
+    with open(__file__, "rb") as f:
+        h.update(f.read())
+    body = dict(meta)
+    body["files"] = [[os.path.abspath(p), os.path.getsize(p), int(os.path.getmtime(p))] for p in files]
+    h.update(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return h.hexdigest()
+
+
+def save_entity_cache(path: str, d: EntityDataset, fingerprint: str) -> None:
+    """EntityDataset を非圧縮 .npz として書き出す（配列はそのまま、数と文字列は _meta の JSON に）"""
+    out_dir = os.path.dirname(os.path.abspath(path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    arrays: dict[str, np.ndarray] = {}
+    meta: dict[str, Any] = {}
+    for f in fields(d):
+        val = getattr(d, f.name)
+        if isinstance(val, np.ndarray):
+            arrays[f.name] = val
+        else:
+            meta[f.name] = val
+    np.savez(
+        path,
+        **arrays,
+        _meta=np.asarray([json.dumps(meta, ensure_ascii=False)]),
+        _fingerprint=np.asarray([fingerprint]),
+    )
+
+
+def load_entity_cache(path: str, fingerprint: str) -> EntityDataset | None:
+    """キャッシュ .npz を読む。無い・指紋が違う・形が違えば None"""
+    if not os.path.exists(path):
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            if str(z["_fingerprint"][0]) != fingerprint:
+                return None
+            meta = json.loads(str(z["_meta"][0]))
+            kw = {f.name: (z[f.name] if f.name in z.files else meta[f.name]) for f in fields(EntityDataset)}
+        return EntityDataset(**kw)
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+# GPU VRAM に常駐させる局面ごとの配列（ミニバッチはここから index_select で切り出す）
+_RESIDENT_FIELDS = ("card_ids", "zone_ids", "dyn_feat", "token_mask", "scalars", "s", "weight")
+
+
+class EntityBatcher:
+    """局面の添字からミニバッチのテンソル (card_ids, zone_ids, dyn_feat, token_mask, scalars, s, weight) を作る。
+    GPU 常駐なら全局面の配列を VRAM に置いて切り出し、そうでなければ NumPy から都度転送する（値はどちらも同じ）"""
+
+    def __init__(self, d: EntityDataset, device: torch.device, mode: str) -> None:
+        self.d = d
+        self.device = device
+        self.gpu: dict[str, torch.Tensor] | None = None
+        if device.type != "cuda" or mode == "off":
+            return
+        need = sum(getattr(d, k).nbytes for k in _RESIDENT_FIELDS)
+        if mode == "auto":
+            free_bytes, _ = torch.cuda.mem_get_info(device)
+            # 学習の活性化・最適化の状態のための余裕を残す
+            if need > int(free_bytes * 0.6):
+                return
+        self.gpu = {k: torch.from_numpy(np.ascontiguousarray(getattr(self.d, k))).to(device) for k in _RESIDENT_FIELDS}
+        print(f"GPU VRAM 常駐モード: 有効 ({need / (1024 * 1024):.1f} MB)", flush=True)
+
+    def take(self, ids: np.ndarray) -> tuple[torch.Tensor, ...]:
+        dev = self.device
+        if self.gpu is not None:
+            ids_t = torch.from_numpy(ids).to(dev, dtype=torch.long)
+            g = {k: v.index_select(0, ids_t) for k, v in self.gpu.items()}
+        else:
+            g = {k: torch.from_numpy(getattr(self.d, k)[ids]).to(dev, non_blocking=True) for k in _RESIDENT_FIELDS}
+        return (
+            g["card_ids"].long(),
+            g["zone_ids"].long(),
+            g["dyn_feat"].float(),
+            g["token_mask"].bool(),
+            g["scalars"],
+            g["s"],
+            g["weight"],
+        )
 
 
 def _fill_board_card_dyn(dst: np.ndarray, bc: dict[str, Any]) -> None:
@@ -563,11 +660,13 @@ def load_entity_data(
     imagined_weight: float = 1.0,
     iv_res: bool = True,
     max_games: int = 0,
+    rules: str | None = None,
 ) -> EntityDataset:
     """
     既存の svwb td selfplay JSONL から Entity Transformer 用データセットを構築する。
     'b'（場の詳細属性）がある場合はそれを優先し、手札・クレスト・スカラーは 'x'/'v' から展開する。
     """
+    rules_check = RulesCheck(rules)
     vocab_len = len(vocab)
     vocab_to_id = {cid: i + 1 for i, cid in enumerate(vocab)}
     zone_idx = {z: i for i, z in enumerate(zones)}
@@ -611,6 +710,7 @@ def load_entity_data(
     oh_ids_list: list[np.ndarray] = []
     oh_has_list: list[int] = []
     n_belief_samples = 0
+    checks: list[tuple[int, float, list[float] | None]] = []
 
     n_games = 0
     n_iv_pairs = 0
@@ -624,6 +724,7 @@ def load_entity_data(
                 if not line:
                     continue
                 r = json.loads(line)
+                rules_check(r, path)
                 if "cmp" in r:
                     continue
                 iv = r.get("iv")
@@ -812,6 +913,8 @@ def load_entity_data(
                         else:
                             oh_has_list.append(0)
                         oh_ids_list.append(oh_arr)
+                        if "ze" in x:
+                            checks.append((i_sample, float(x["ze"]), x.get("zp") if p_tgt >= 0 else None))
                         if ph == 2:
                             anchor_list.append(prev)
                             weight_list.append(base_w * imagined_weight)
@@ -821,6 +924,16 @@ def load_entity_data(
                             if prev >= 0:
                                 next_list[prev] = i_sample
                             prev = i_sample
+
+    check_idx = check_z = check_p = None
+    if checks:
+        check_idx = np.asarray([i for i, _, _ in checks], dtype=np.int64)
+        check_z = np.asarray([z for _, z, _ in checks], dtype=np.float32)
+        check_p = np.full((len(checks), MAX_POLICY_ACTIONS), np.nan, dtype=np.float32)
+        for k, (_, _, zp) in enumerate(checks):
+            if zp:
+                lim = min(len(zp), MAX_POLICY_ACTIONS)
+                check_p[k, :lim] = np.asarray(zp[:lim], dtype=np.float32)
 
     return EntityDataset(
         card_ids=np.stack(card_ids_list) if card_ids_list else np.zeros((0, MAX_TOKENS), dtype=np.int16),
@@ -851,6 +964,10 @@ def load_entity_data(
         n_belief_samples=n_belief_samples,
         n_games=n_games,
         n_iv_pairs=n_iv_pairs,
+        rules=rules_check.fingerprint(),
+        check_idx=check_idx,
+        check_z=check_z,
+        check_p=check_p,
     )
 
 
@@ -890,20 +1007,19 @@ def predict_all_entity(
     device: torch.device,
     batch_size: int = 2048,
     use_amp: bool = True,
+    batcher: EntityBatcher | None = None,
 ) -> np.ndarray:
     model.eval()
     n = len(d.s)
     out = np.empty(n, dtype=np.float32)
     amp_enabled = use_amp and device.type == "cuda"
+    if batcher is None:
+        batcher = EntityBatcher(d, device, "off")
     for start in range(0, n, batch_size):
         end = min(n, start + batch_size)
-        cid = torch.from_numpy(d.card_ids[start:end]).to(device, dtype=torch.long, non_blocking=True)
-        zid = torch.from_numpy(d.zone_ids[start:end]).to(device, dtype=torch.long, non_blocking=True)
-        dyn = torch.from_numpy(d.dyn_feat[start:end]).to(device, dtype=torch.float32, non_blocking=True)
-        msk = torch.from_numpy(d.token_mask[start:end]).to(device, dtype=torch.bool, non_blocking=True)
-        sc = torch.from_numpy(d.scalars[start:end]).to(device, non_blocking=True)
-        s = torch.from_numpy(d.s[start:end]).to(device, non_blocking=True)
-        s_idx, s_w, s_off, s_msk = gather_summary_batch(d, np.arange(start, end), device)
+        ids = np.arange(start, end)
+        cid, zid, dyn, msk, sc, s, _ = batcher.take(ids)
+        s_idx, s_w, s_off, s_msk = gather_summary_batch(d, ids, device)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
             s_vecs = model.compute_summary_vecs(s_idx, s_w, s_off, end - start)
             probs = torch.sigmoid(model(cid, zid, dyn, msk, sc, s, s_vecs, s_msk))
@@ -979,6 +1095,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model", default=None, help="vocab/zones/scalars 参照元の既存モデル (.json / .vnbin)")
     p.add_argument("--cards", default=None, help="静的カード属性用の data/cards.json")
     p.add_argument("--data", default=None, help="自己対戦 JSONL（カンマ区切りまたは glob）")
+    p.add_argument("--rules", default=None, help="自己対戦の記録のルールの指紋がこれと一致することを確かめる（svwb golden rules）")
+    p.add_argument("--cache", default=None, help="読み込んだデータセットのキャッシュ (.npz) のパス（JSONL の読み直しを省く）")
+    p.add_argument("--gpu-resident", choices=["auto", "on", "off"], default="auto", help="局面の配列を GPU VRAM に常駐させるか")
     p.add_argument("--out", default=None, help="学習済みチェックポイント出力 (.pt)")
     p.add_argument("--out-etbin", default=None, help="Rust ネイティブ推論用バイナリ出力 (.etbin)")
     p.add_argument("--bin-dtype", choices=["f16", "f32"], default="f16", help=".etbin 出力精度")
@@ -1025,14 +1144,41 @@ def main() -> int:
     static_table = build_static_card_table(vocab, args.cards)
 
     files = expand_data_files(args.data)
-    d = load_entity_data(
-        files=files,
-        vocab=vocab,
-        zones=zones,
-        n_scalars=n_scalars,
-        holdout=args.holdout,
-        max_games=args.max_games,
+    d: EntityDataset | None = None
+    fp = (
+        entity_cache_fingerprint(
+            files,
+            {
+                "vocab": vocab,
+                "zones": zones,
+                "n_scalars": n_scalars,
+                "holdout": args.holdout,
+                "max_games": args.max_games,
+            },
+        )
+        if args.cache
+        else None
     )
+    if args.cache and fp is not None:
+        d = load_entity_cache(args.cache, fp)
+        # ルールの指紋が --rules と違うキャッシュは使わず、記録から読み直して確かめる
+        if d is not None and args.rules is not None and d.rules != args.rules:
+            d = None
+        if d is not None:
+            print(f"キャッシュを読みました: {args.cache}", flush=True)
+    if d is None:
+        d = load_entity_data(
+            files=files,
+            vocab=vocab,
+            zones=zones,
+            n_scalars=n_scalars,
+            holdout=args.holdout,
+            max_games=args.max_games,
+            rules=args.rules,
+        )
+        if args.cache and fp is not None:
+            save_entity_cache(args.cache, d, fp)
+            print(f"キャッシュを書き出しました: {args.cache}", flush=True)
     print(
         f"読み込み完了: 局面 {len(d.s)}（試合 {d.n_games}、確かめ用 {int(d.holdout.sum())}、"
         f"Policy付き {d.n_policy_samples}、Belief付き {d.n_belief_samples}） [{time.perf_counter() - t0:.1f}s]",
@@ -1063,38 +1209,35 @@ def main() -> int:
         optimizer, T_max=steps_per_epoch * args.epochs, eta_min=0.0
     )
 
+    batcher = EntityBatcher(d, device, args.gpu_resident)
+
     # 予測（TD 目標・確かめ用の損失のもと）は bf16 にしない（精度が 3 桁ほどに落ちる）。AMP は学習の順伝播・逆伝播だけ
-    v0 = predict_all_entity(net, d, device, use_amp=False)
-    report("学習前", d, v0, lambda_returns(d, v0, args.lam))
+    v0 = predict_all_entity(net, d, device, use_amp=False, batcher=batcher)
+    # エポック末の予測と TD 目標は、そのまま次のエポックの目標に使う（重みが同じなので作り直さない）
+    targets = lambda_returns(d, v0, args.lam)
+    report("学習前", d, v0, targets)
     best_loss = holdout_loss(d, v0, {0, 2})
     best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
     best_epoch = 0
 
     for epoch in range(args.epochs):
         ep_t0 = time.perf_counter()
-        v_cur = v0 if epoch == 0 else predict_all_entity(net, d, device, use_amp=False)
-        targets = lambda_returns(d, v_cur, args.lam)
         perm = rng.permutation(train_idx)
 
         net.train()
+        # 損失・正解数は GPU 上で足し、エポック末に 1 回だけ取り出す（ミニバッチごとの .item() で GPU を待たないため）
         loss_sum_t = torch.zeros((), dtype=torch.float64, device=device)
-        pol_loss_sum = 0.0
-        pol_correct = 0
+        pol_loss_sum_t = torch.zeros((), dtype=torch.float64, device=device)
+        pol_correct_t = torch.zeros((), dtype=torch.int64, device=device)
         pol_count = 0
-        bel_loss_sum = 0.0
+        bel_loss_sum_t = torch.zeros((), dtype=torch.float64, device=device)
         bel_count = 0
         use_policy = d.n_policy_samples > 0 and args.policy_weight > 0.0
         use_belief = d.n_belief_samples > 0 and args.belief_weight > 0.0
         for b0 in range(0, len(perm), args.batch):
             ids = perm[b0 : b0 + args.batch]
-            cid = torch.from_numpy(d.card_ids[ids]).to(device, dtype=torch.long, non_blocking=True)
-            zid = torch.from_numpy(d.zone_ids[ids]).to(device, dtype=torch.long, non_blocking=True)
-            dyn = torch.from_numpy(d.dyn_feat[ids]).to(device, dtype=torch.float32, non_blocking=True)
-            msk = torch.from_numpy(d.token_mask[ids]).to(device, dtype=torch.bool, non_blocking=True)
-            sc = torch.from_numpy(d.scalars[ids]).to(device, non_blocking=True)
-            s = torch.from_numpy(d.s[ids]).to(device, non_blocking=True)
+            cid, zid, dyn, msk, sc, s, w = batcher.take(ids)
             tgt = torch.from_numpy(targets[ids]).to(device, non_blocking=True)
-            w = torch.from_numpy(d.weight[ids]).to(device, non_blocking=True)
             s_idx, s_w, s_off, s_msk = gather_summary_batch(d, ids, device)
 
             optimizer.zero_grad(set_to_none=True)
@@ -1120,9 +1263,10 @@ def main() -> int:
                         p_sel = p_logits[has_pol_t]
                         p_loss = F.cross_entropy(p_sel, p_tgt_t)
                         loss = loss + args.policy_weight * p_loss
-                        pol_loss_sum += float(p_loss.detach().item()) * int(has_pol.sum())
-                        pol_correct += int((p_sel.detach().argmax(dim=-1) == p_tgt_t).sum().item())
-                        pol_count += int(has_pol.sum())
+                        n_pol = int(has_pol.sum())
+                        pol_loss_sum_t += p_loss.detach().double() * n_pol
+                        pol_correct_t += (p_sel.detach().argmax(dim=-1) == p_tgt_t).sum()
+                        pol_count += n_pol
 
                 if use_belief:
                     has_bel = d.oh_has[ids] != 0
@@ -1142,7 +1286,7 @@ def main() -> int:
                         pos_w = torch.tensor(20.0, device=device, dtype=b_logits.dtype)
                         b_loss = F.binary_cross_entropy_with_logits(b_logits, b_tgt, pos_weight=pos_w)
                         loss = loss + args.belief_weight * b_loss
-                        bel_loss_sum += float(b_loss.detach().item()) * len(bel_rows)
+                        bel_loss_sum_t += b_loss.detach().double() * len(bel_rows)
                         bel_count += len(bel_rows)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -1152,9 +1296,13 @@ def main() -> int:
                 net.a.clamp_(min=0.005)
             loss_sum_t += bce.detach().sum(dtype=torch.float64)
 
-        v_ep = predict_all_entity(net, d, device, use_amp=False)
+        v_ep = predict_all_entity(net, d, device, use_amp=False, batcher=batcher)
+        targets = lambda_returns(d, v_ep, args.lam)
         ep_sec = time.perf_counter() - ep_t0
         cur_lr = optimizer.param_groups[0]["lr"]
+        pol_loss_sum = float(pol_loss_sum_t.item())
+        pol_correct = int(pol_correct_t.item())
+        bel_loss_sum = float(bel_loss_sum_t.item())
         pol_str = (
             f"、Policy損失 {pol_loss_sum / pol_count:.3f} (top1 {100.0 * pol_correct / pol_count:.1f}%)"
             if pol_count > 0
@@ -1166,7 +1314,7 @@ def main() -> int:
             f"a {net.a.item():.4f}、c {net.c.item():.3f}、lr {cur_lr:.2e}、{ep_sec:.1f}s）",
             d,
             v_ep,
-            lambda_returns(d, v_ep, args.lam),
+            targets,
         )
         hl = holdout_loss(d, v_ep, {0, 2})
         if hl < best_loss:

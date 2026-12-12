@@ -621,10 +621,15 @@ impl ValueNet {
     /// ファイル（npm run td / td_train_gpu.py が書き出す .json または .vnbin モデル）から読む
     pub fn load(path: &str) -> Result<ValueNet, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{path} を読めません: {e}"))?;
+        ValueNet::from_bytes(&bytes, path)
+    }
+
+    /// 読み込み済みのファイルの中身（.json または .vnbin）から作る。path はエラーの表示にだけ使う
+    pub fn from_bytes(bytes: &[u8], path: &str) -> Result<ValueNet, String> {
         if bytes.starts_with(VNBIN_MAGIC) {
-            return ValueNet::from_vnbin(&bytes).map_err(|e| format!("{path}: {e}"));
+            return ValueNet::from_vnbin(bytes).map_err(|e| format!("{path}: {e}"));
         }
-        let raw: RawValueNet = serde_json::from_slice(&bytes)
+        let raw: RawValueNet = serde_json::from_slice(bytes)
             .map_err(|e| format!("{path} は ValueNetModel ではありません: {e}"))?;
         ValueNet::new(raw)
     }

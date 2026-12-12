@@ -1136,6 +1136,13 @@ fn apply_play(s: &mut GameState, iid: Iid) {
     } else {
         cd.ctype
     };
+    // 連携は、プレイしたフォロワー自身のファンファーレではプレイする前の数で判定する（docs/rules.md 12章）。スターターの局面は変えない
+    if played_as == CardType::Follower && s.players[p].ext.rotation {
+        ctx.set_var(
+            data().var_link_before_play,
+            s.players[p].ext.entered.len() as i32 + 1,
+        );
+    }
     enter_board(s, p, b);
     push_abilities(s, &fanfare, &ctx);
     fire_ally_play(s, p, iid, cid, played_as, enhanced);
@@ -1384,6 +1391,8 @@ fn apply_fuse(s: &mut GameState, host_iid: Iid, materials: &[Iid]) {
     }
     let host = &mut hand[hi];
     host.fused_this_turn = true;
+    // 融合先は相手に公開される。素材は公開されない（docs/rules.md の「融合」）
+    host.revealed = true;
     let (host_card, n_kinds) = (host.card, host.fused_kinds.len() as i32);
     hand.retain(|c| !materials.contains(&c.iid));
     let d = data();

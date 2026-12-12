@@ -40,7 +40,11 @@ pub fn model_eval(net: Arc<ValueNet>) -> ExtraEval {
 
 /// 補正のモデルのファイルを読む（モデルと、その baseWeights の JSON）
 pub fn load_model(path: &str) -> Result<(Arc<ValueNet>, Json), String> {
-    let net = ValueNet::load(path)?;
+    model_with_base(ValueNet::load(path)?, path)
+}
+
+/// モデルと、その baseWeights の JSON（load_model の後半。読み込み済みのモデルから作る）
+fn model_with_base(net: ValueNet, path: &str) -> Result<(Arc<ValueNet>, Json), String> {
     let base_text = serde_json::to_string(&net.base_weights)
         .map_err(|e| format!("{path} の baseWeights を変換できません: {e}"))?;
     let base = Json::parse(&base_text)?;
@@ -65,7 +69,8 @@ fn load_eval_fn(path: &str) -> Result<(ExtraEval, Json, Option<Arc<EntityNet>>),
         let eval_fn: ExtraEval = Arc::new(move |s, p, phase| net.eval(s, p, phase));
         return Ok((eval_fn, base, pnet));
     }
-    let (net, file) = load_model(path)?;
+    // 読んだ中身をそのまま使う（ファイルを読み直さない）
+    let (net, file) = model_with_base(ValueNet::from_bytes(&bytes, path)?, path)?;
     let base = file
         .get("baseWeights")
         .cloned()

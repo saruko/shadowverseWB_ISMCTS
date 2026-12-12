@@ -51,6 +51,10 @@
 //!
 //! --check 1 なら、各局面にモデルの補正の値（評価の点数の単位）も書く（"z"）。`npm run td -- check` で、学習側（scripts/valueNet.ts）が
 //! "x" と "b" から出す補正が探索の補正と同じかを確かめる（場のカードのネットワークを変えたとき用）。
+//!
+//! --etCheck <.etbin> なら、各局面に Entity Transformer の補正の値（"ze"）と、Policy を書く局面にはその候補の手のロジット
+//! （"zp"、"p" の "a" と同じ並び）も書く。scripts/test_entity_parity.py が、学習側（scripts/entity_transformer.py）が記録から作る
+//! 特徴量で同じ値になるかを確かめる（特徴量を足したり並びを変えたりしたとき用）。
 
 use super::deck_compare::read_deck;
 use super::options::model_eval;
@@ -58,7 +62,7 @@ use super::parallel::parallel_map;
 use super::{compare_decks, fixed, seconds_since, Tally};
 use crate::ai::aidata::{ai_data, weights_with};
 use crate::ai::determinize::determinize;
-use crate::ai::entitynet::encode_action_pointer;
+use crate::ai::entitynet::{encode_action_pointer, EntityNet};
 use crate::ai::eval::{evaluate_with, EvalWeights};
 use crate::ai::mulligan::default_deck_name_of;
 use crate::ai::search::{MulliganMode, SearchAgent, SearchOptions};
@@ -66,6 +70,7 @@ use crate::ai::valuenet::{ValueNet, ValuePhase};
 use crate::ai::{Agent, Rng};
 use crate::data::{data, CardIdx, Deck};
 use crate::game::{acting_player, apply_action, create_game, legal_actions, resolve_turn_end};
+use crate::golden::rules_fingerprint;
 use crate::jsnum::{js_num, round_precision};
 use crate::state::{
     hand_cost, next_random, opponent, Action, Evolve, GameState, Iid, OnBoard, Phase, PlayerIndex,
@@ -124,6 +129,9 @@ struct Model {
     policy: bool,
     /// 相手の実際の手札の vocab 添字を補助タスク（Opponent Belief）用に書き出す（--belief）
     belief: bool,
+    /// 局面に Entity Transformer の補正の値（"ze"）と、Policy の候補の手のロジット（"zp"）も書く（--etCheck <.etbin>）。
+    /// 学習側（scripts/entity_transformer.py）が記録から作る特徴量が推論と同じかを scripts/test_entity_parity.py で確かめる
+    et_check: Option<Arc<EntityNet>>,
 }
 
 fn model_options(net: Arc<ValueNet>, opp_beam: bool, classic: bool) -> Result<Model, String> {
@@ -158,6 +166,7 @@ fn model_options(net: Arc<ValueNet>, opp_beam: bool, classic: bool) -> Result<Mo
         imagined: 0,
         policy: false,
         belief: false,
+        et_check: None,
     })
 }
 
@@ -179,6 +188,7 @@ struct Summary {
 
 /// 局面 1 つ（{"ph":…,"s":…,"x":[…],"v":[…]}、ランダムに打った局面は "ex":1、board なら場のカードの属性 "b" と手札の並び "h" も）。
 /// ph は 0: ターン末、1: 自分のターンの最初、2: 探索が相手のターンを読んだ後の想像の局面（--imagined）
+#[allow(clippy::too_many_arguments)]
 fn write_sample(
     out: &mut String,
     m: &Model,
@@ -226,8 +236,15 @@ fn write_sample(
             js_num(round_precision(m.net.eval(s, p, phase), 12))
         ));
     }
+    if let Some(et) = &m.et_check {
+        out.push_str(&format!(
+            ",\"ze\":{}",
+            js_num(round_precision(et.eval(s, p, phase), 12))
+        ));
+    }
     if let Some((legal, chosen)) = policy_info {
         let mut encoded: Vec<(u8, u8, u8)> = Vec::new();
+        let mut encoded_actions: Vec<Action> = Vec::new();
         let mut chosen_idx: Option<usize> = None;
         for a in legal {
             if let Some(triple) = encode_action_pointer(s, p, a) {
@@ -235,6 +252,7 @@ fn write_sample(
                     chosen_idx = Some(encoded.len());
                 }
                 encoded.push(triple);
+                encoded_actions.push(a.clone());
             }
         }
         if let Some(ci) = chosen_idx {
@@ -246,6 +264,21 @@ fn write_sample(
                 out.push_str(&format!("[{t},{src},{dst}]"));
             }
             out.push_str(&format!("],\"c\":{ci}}}"));
+            // "a" と同じ並びの、推論の Policy Head のロジット
+            if let Some(logits) = m
+                .et_check
+                .as_ref()
+                .and_then(|et| et.score_actions(s, p, phase, &encoded_actions))
+            {
+                out.push_str(",\"zp\":[");
+                for (i, l) in logits.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&js_num(round_precision(*l as f64, 9)));
+                }
+                out.push(']');
+            }
         }
     }
     if m.belief && phase != ValuePhase::Imagined {
@@ -654,14 +687,15 @@ fn play_out(
     }
 }
 
-/// 試合 1 つの JSON の 1 行（介入した試合は "iv" も）
+/// 試合 1 つの JSON の 1 行（介入した試合は "iv" も。"rules" はルールの指紋 `golden::rules_fingerprint`）
 fn record_line(g: u32, names: &[String; 2], r: &Played, iv: Option<String>) -> String {
     let winner = r
         .state
         .winner
         .unwrap_or_else(|| panic!("試合 {g} に勝者がいません"));
     format!(
-        "{{\"g\":{g},\"decks\":[{},{}],\"winner\":{winner},\"turns\":{},{}\"samples\":[[{}],[{}]]}}",
+        "{{\"g\":{g},\"rules\":\"{}\",\"decks\":[{},{}],\"winner\":{winner},\"turns\":{},{}\"samples\":[[{}],[{}]]}}",
+        rules_fingerprint(),
         serde_json::to_string(&names[0]).expect("名前"),
         serde_json::to_string(&names[1]).expect("名前"),
         r.state.turn,
@@ -1068,6 +1102,10 @@ fn selfplay(args: &[(String, String)]) -> Result<(), String> {
         "0" => false,
         "1" => true,
         x => return Err(format!("--belief は 0 か 1: {x}")),
+    };
+    m.et_check = match arg(args, "etCheck") {
+        None => None,
+        Some(path) => Some(Arc::new(EntityNet::load(path)?)),
     };
     let cmp = if cmp_k > 0.0 {
         Some(Compare {

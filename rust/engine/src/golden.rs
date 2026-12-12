@@ -18,7 +18,7 @@ use crate::ai::Agent;
 use crate::canonical::{action_canon, fnv, state_canon};
 use crate::game::resolve_turn_end;
 use crate::json::Json;
-use crate::sim::{play_ai, play_random};
+use crate::sim::{play_ai, play_random, play_random_rotation};
 use crate::state::{Action, GameState, Phase};
 use crate::state_json::{state_from_json, state_to_json};
 
@@ -226,6 +226,26 @@ pub fn engine_line(g: u32, random_decks: bool, json: bool) -> Result<String, Str
         winner(end.winner),
         fnv(&hashes.join(" "))
     ))
+}
+
+/// ルールの指紋の試合数
+const RULES_FINGERPRINT_GAMES: u32 = 40;
+
+/// ルールの指紋。ローテーションのカードのランダムなデッキで、ランダムな手の試合を決まったシードで打ったときの、
+/// 手番ごとの局面と合法手のハッシュ。カードの能力・エンジンのルールが変わると変わり、AI を変えても変わらない。
+/// 自己対戦の記録（`svwb td selfplay` の各行の `rules`）に入れ、学習（scripts/td_train_gpu.py）で違うルールの記録を混ぜない
+pub fn rules_fingerprint() -> &'static str {
+    static FINGERPRINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FINGERPRINT.get_or_init(|| {
+        let games: Vec<String> = (0..RULES_FINGERPRINT_GAMES)
+            .map(|g| {
+                let mut hashes = Vec::new();
+                play_random_rotation(g, |_, s, legal| hashes.push(fnv(&step_canon(s, legal))));
+                fnv(&hashes.join(" "))
+            })
+            .collect();
+        fnv(&games.join(" "))
+    })
 }
 
 /// 1 試合分の行

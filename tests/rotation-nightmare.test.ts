@@ -328,6 +328,17 @@ describe("『スケルトン』・死者", () => {
     expect(t.players[me].leaderHp).toBe(13);
   });
 
+  it("フェイタルテイカー: 変身したスケルトンは場に出たばかりとして扱い、前のターンから場にいても攻撃できない", () => {
+    // docs/rules.md 11章「変身したカード」（swb-core の記録: チュートリアル BTT_10531065-66）
+    const { s, me } = setup({ turn: 5 });
+    const old = toBoard(s, me, "燃え滾る闘志・フェザー");
+    expect(can(s, { type: "attack", attacker: old.iid, target: "leader" })).toBe(true);
+    const t = play(s, toHand(s, me, "フェイタルテイカー"));
+    const skeleton = board(t, me).find((c) => c.iid === old.iid);
+    expect(skeleton && nameOf(skeleton.cardId)).toBe("スケルトン");
+    expect(can(t, { type: "attack", attacker: old.iid, target: "leader" })).toBe(false);
+  });
+
   it("テイマースケルトン: 出したゾンビとスケルトン（死者）は疾走を持つ", () => {
     const { s, me } = setup();
     const t = play(s, toHand(s, me, "テイマースケルトン"));
