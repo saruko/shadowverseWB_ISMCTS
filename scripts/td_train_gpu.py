@@ -785,6 +785,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--focus-weight", type=float, default=3.0, help="focus-deck 視点の重み倍率")
     p.add_argument("--focus-only", action="store_true", help="focus-deck 視点の局面だけで学習する")
     p.add_argument("--anchor-l2", type=float, default=0.0, help="初期重みからの L2 距離ペナルティ（忘却防止）")
+    p.add_argument("--dropZone", default=None, help="このゾーンの入力を 0 にして学ぶ（足したゾーンの効き目を分ける対照）")
     return p.parse_args()
 
 
@@ -866,6 +867,13 @@ def main() -> int:
                 save_dataset_cache(args.cache, d, fp)
                 print(f"キャッシュを書き出しました: {args.cache}", flush=True)
     check_dataset_rules(d, args.rules, (args.cache or files[0]) if cache_hit else "自己対戦の記録")
+    if args.dropZone:
+        # キャッシュには元の値を残し、読んだ後に消す
+        v_len = len(raw_model["vocab"])
+        lo = raw_model["zones"].index(args.dropZone) * v_len
+        hit = (d.idx >= lo) & (d.idx < lo + v_len)
+        d.val[hit] = 0.0
+        print(f"--dropZone {args.dropZone}: 入力 {int(hit.sum())} 個を 0 にした", flush=True)
     n = len(d.s)
     n_hold = int(d.holdout.sum())
     n_exp = int(d.explored.sum())

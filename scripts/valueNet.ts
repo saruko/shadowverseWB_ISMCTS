@@ -17,7 +17,8 @@ import { CARD_ABILITIES, CREST_ABILITIES } from "../src/cards/abilities";
 
 /**
  * カード・クレストごとの入力の種類。モデルはこの並びの部分列を持つ（足す前のモデルも読める）。
- * 後ろの 4 つは場のフォロワーの攻撃力・体力（カードごとの合計を 5 で割る）
+ * 後ろの 4 つは場のフォロワーの攻撃力・体力（カードごとの合計を 5 で割る）。
+ * "oppPlayed" は相手がこのバトル中に手札からプレイしたカード（2026-12-13）
  */
 export const VALUE_ZONES = [
   "myHand",
@@ -37,6 +38,7 @@ export const VALUE_ZONES = [
   "myDeck",
   "oppGrave",
   "myGrave",
+  "oppPlayed",
 ] as const;
 
 /**

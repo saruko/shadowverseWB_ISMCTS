@@ -1,6 +1,6 @@
 //! TD 学習の自己対戦（TypeScript 版 scripts/td-main.ts の selfplay。npm run td -- selfplay と同じ試合・同じ JSON Lines）。
 //!
-//!   svwb td selfplay --model m0.json --games 2000 [--start 0] [--eps 0.1] [--opp greedy|beam] [--iv 0] [--ivZone hand|board|both|drawn] [--ivRes 0] [--imagined 0] [--sampling classic|default] [--cmp 0] [--rollouts 8] [--board 1] [--check 0] [--decks <デッキ>,…] [--vs <デッキ>] --out d0.jsonl
+//!   svwb td selfplay --model m0.json --games 2000 [--start 0] [--eps 0.1] [--opp greedy|beam] [--iv 0] [--ivZone hand|board|both|drawn] [--ivRes 0] [--imagined 0] [--sampling classic|default] [--cmp 0] [--rollouts 8] [--rollSampling default|classic] [--board 1] [--check 0] [--decks <デッキ>,…] [--vs <デッキ>] [--oppModel <モデル>] --out d0.jsonl
 //!
 //! --sampling default なら探索 AI の既定の読み方（ビームは 1 回・幅 128、上位の手の読み直しで相手の手札を 12 通り引き直す）で打つ
 //! （既定の classic は今までの自己対戦と同じ、決定化 3 回・幅 32）。
@@ -29,13 +29,17 @@
 //! --cmp k なら、各試合で 1 つの自分のターンの最初（--iv と同じ選び方）から、探索が読んだ点数の高い順に最初の手の違う並びを k 個まで選び、
 //! 並びごとにターン末から最後まで --rollouts 回打った勝ち数を書き出す（"cmp" 付きの行。打ち比べ）。r 回目はどの並びも同じ乱数で
 //! 見えない情報を並べ直して打つので、手札や山札の運の大半が並びどうしで共通になり、並びの差だけが残る。最後まで打つのは相手のターンを
-//! 貪欲法で読む探索 AI（ビームは 1 回・幅 128）。--iv とは一緒に使えない。docs/ai-notes.md「同じ局面からの手の比べ合いを学ぶ」
+//! 貪欲法で読む探索 AI（ビームは 1 回・幅 128。--rollSampling classic なら決定化 3 回・幅 32 の速い読み方）。
+//! 候補ごとに "r"（r 回目に勝ったかの 0/1 の列）も書く。--iv とは一緒に使えない。docs/ai-notes.md「同じ局面からの手の比べ合いを学ぶ」
 //!
 //! --decks なら、比較用の 7 デッキの代わりに、並べたデッキ（デフォルトデッキの名前・キーか、デッキのテキストファイル。
 //! deck-compare の --file と同じ形式）の全組を順に回す（n デッキなら試合 g は (g mod n, (g / n) mod n) の組）。
 //! 学習した補正の知らないカードの入ったデッキを自己対戦に混ぜて学び直す用。デフォルトデッキと違うデッキのマリガンは、
 //! 返し方ごとに引き直しを試して選ぶ（`mulligan: "sample"`。マリガンのモデルはデフォルトデッキしか知らない）。
 //! docs/ai-notes.md「ロイヤルに勝ち越せるデッキを探す」
+//! --oppModel <モデル> なら、片方の席（デッキの全組を一回りするごとに入れ替える）はそのモデルの補正で打つ固定した相手になる。
+//! 相手の席はランダムな手を打たず、局面も書き出さない（"samples" のその席は空）。固定した相手にだけ勝つように学ぶ「搾取役」を作り、
+//! 今の補正に穴があるかを調べる用。--iv・--ivRes・--cmp・--vs とは一緒に使えない。docs/ai-notes.md「固定した相手にだけ勝つ搾取役」
 //! --vs <デッキ> なら、どの試合も片方がそのデッキで、もう片方（挑戦する側）は並べたデッキ（--decks か比較用の 7 デッキから
 //! そのデッキを除いたもの）を順に回す（m デッキなら試合 g の挑戦する側は g mod m、(g / m) mod 2 が 0 なら挑戦する側が先攻）。
 //! --iv・--cmp で介入するのは挑戦する側だけ。特定の相手との試合でのカードの価値を測る用。docs/ai-notes.md「ロイヤル対策 5 回目」
@@ -132,6 +136,18 @@ struct Model {
     /// 局面に Entity Transformer の補正の値（"ze"）と、Policy の候補の手のロジット（"zp"）も書く（--etCheck <.etbin>）。
     /// 学習側（scripts/entity_transformer.py）が記録から作る特徴量が推論と同じかを scripts/test_entity_parity.py で確かめる
     et_check: Option<Arc<EntityNet>>,
+    /// 固定した相手の読み方と、席を入れ替える周期（--oppModel。試合 g の相手の席は 1 − (g / 周期) mod 2）。
+    /// 相手の席はランダムな手を打たず、局面も書き出さない
+    frozen: Option<(SearchOptions, u32)>,
+}
+
+impl Model {
+    /// 試合 g で固定した相手（--oppModel）が座る席
+    fn frozen_seat(&self, g: u32) -> Option<PlayerIndex> {
+        self.frozen
+            .as_ref()
+            .map(|(_, period)| 1 - ((g / period) % 2) as usize)
+    }
 }
 
 fn model_options(net: Arc<ValueNet>, opp_beam: bool, classic: bool) -> Result<Model, String> {
@@ -167,6 +183,7 @@ fn model_options(net: Arc<ValueNet>, opp_beam: bool, classic: bool) -> Result<Mo
         policy: false,
         belief: false,
         et_check: None,
+        frozen: None,
     })
 }
 
@@ -546,8 +563,12 @@ fn play_out(
         v
     };
     // デフォルトデッキと違うデッキ（--decks）のマリガンは、返し方ごとに引き直しを試して選ぶ（マリガンのモデルはデフォルトデッキしか知らない）
+    let frozen = m.frozen_seat(g);
     let agent = |p: PlayerIndex| {
-        let mut o = m.opts.clone();
+        let mut o = match &m.frozen {
+            Some((o, _)) if frozen == Some(p) => o.clone(),
+            _ => m.opts.clone(),
+        };
         if state.phase == Phase::Mulligan && default_deck_name_of(&state, p).is_none() {
             o.mulligan = MulliganMode::Sample;
         }
@@ -581,6 +602,9 @@ fn play_out(
                     phase: ValuePhase,
                     ex: bool,
                     policy_info: Option<(&[Action], &Action)>| {
+            if frozen == Some(actor) {
+                return;
+            }
             if counts[actor] > 0 {
                 samples[actor].push(',');
             }
@@ -622,7 +646,7 @@ fn play_out(
                 .iter()
                 .filter(|a| !matches!(a, Action::EndTurn))
                 .collect();
-            if eps > 0.0 && !choices.is_empty() && next_float() < eps {
+            if eps > 0.0 && frozen != Some(actor) && !choices.is_empty() && next_float() < eps {
                 action =
                     Some(choices[(next_float() * choices.len() as f64).floor() as usize].clone());
                 explored += 1;
@@ -782,23 +806,27 @@ fn compare_plans(
     if cands.len() < 2 {
         return None;
     }
-    let mut wins = vec![0usize; cands.len()];
+    // 並びごとの、r 回目に勝ったか（"r"。選ぶ回と測る回を分けて、最大を取る偏りなしに差を測るため）
+    let mut wins = vec![String::new(); cands.len()];
     for r in 0..c.rollouts {
         // r 回目はどの並びも同じ乱数
         let rs = seed ^ 0x9b05688c_u32.wrapping_mul(r as u32 + 1);
         for (i, (_, end, _, _)) in cands.iter().enumerate() {
-            if rollout_wins(end, p, &c.roll, rs) {
-                wins[i] += 1;
-            }
+            wins[i].push(if rollout_wins(end, p, &c.roll, rs) {
+                '1'
+            } else {
+                '0'
+            });
         }
     }
     let list: Vec<String> = cands
         .iter()
         .zip(&wins)
-        .map(|((v, _, _, json), w)| {
+        .map(|((v, _, _, json), r)| {
             format!(
-                "{{\"val\":{},\"w\":{w},\"sample\":{json}}}",
-                js_num(round_precision(*v, 6))
+                "{{\"val\":{},\"w\":{},\"r\":\"{r}\",\"sample\":{json}}}",
+                js_num(round_precision(*v, 6)),
+                r.matches('1').count()
             )
         })
         .collect();
@@ -1107,11 +1135,16 @@ fn selfplay(args: &[(String, String)]) -> Result<(), String> {
         None => None,
         Some(path) => Some(Arc::new(EntityNet::load(path)?)),
     };
+    let roll_classic = match arg(args, "rollSampling").unwrap_or("default") {
+        "classic" => true,
+        "default" => false,
+        x => return Err(format!("--rollSampling は classic か default: {x}")),
+    };
     let cmp = if cmp_k > 0.0 {
         Some(Compare {
             k: cmp_k as usize,
             rollouts: rollouts as usize,
-            roll: model_options(net, false, false)?,
+            roll: model_options(net, false, roll_classic)?,
         })
     } else {
         None
@@ -1152,6 +1185,15 @@ fn selfplay(args: &[(String, String)]) -> Result<(), String> {
             return Err("--vs のほかにデッキがありません".into());
         }
         println!("相手は {}（挑戦する側 {} 個）", v.name, decks.len());
+    }
+    if let Some(path) = arg(args, "oppModel") {
+        if iv > 0.0 || iv_res > 0.0 || cmp.is_some() || vs.is_some() {
+            return Err("--oppModel は --iv・--ivRes・--cmp・--vs と一緒に使えません".into());
+        }
+        let opp = model_options(Arc::new(ValueNet::load(path)?), opp_beam, classic)?;
+        // デッキの全組を一回りするごとに席を入れ替える
+        m.frozen = Some((opp.opts, (decks.len() * decks.len()) as u32));
+        println!("相手は固定: {path}");
     }
     let mut file = std::fs::File::create(out).map_err(|e| format!("{out} に書けません: {e}"))?;
     let t0 = Instant::now();
@@ -1274,6 +1316,22 @@ mod tests {
                 v
             })
             .collect()
+    }
+
+    #[test]
+    fn frozen_opponent_seat_writes_no_samples() {
+        // --oppModel: 固定した相手の席は周期ごとに入れ替わり、その席の局面は書かない。学ぶ側の局面だけが残る
+        let decks = compare_decks();
+        let mut m = imagined_model(0);
+        m.frozen = Some((imagined_model(0).opts, 2));
+        for (g, frozen) in [(0u32, 1usize), (1, 1), (2, 0)] {
+            assert_eq!(m.frozen_seat(g), Some(frozen));
+            let r = play_one(g, &decks, None, &m, 0.1, 0.0, IvZone::Hand, 0.0, None);
+            let v: serde_json::Value = serde_json::from_str(&r.line).expect("JSON");
+            let n = |p: usize| v["samples"][p].as_array().expect("局面").len();
+            assert_eq!(n(frozen), 0, "g{g}");
+            assert!(n(1 - frozen) > 0, "g{g}");
+        }
     }
 
     #[test]

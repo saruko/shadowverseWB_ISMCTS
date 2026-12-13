@@ -10,8 +10,10 @@ use std::sync::OnceLock;
 
 /// カード・クレストごとの入力の種類。モデルはこの並びの部分列を持つ（足す前のモデルも読める）。
 /// 後ろの 4 つは場のフォロワーの攻撃力・体力（カードごとの合計を 5 で割る）。カードの枚数だけでは、
-/// バフを受けたナイトと素のナイトを区別できない（docs/ai-notes.md「補正の入力に攻撃力・体力を足す」）
-pub const ZONES: [&str; 17] = [
+/// バフを受けたナイトと素のナイトを区別できない（docs/ai-notes.md「補正の入力に攻撃力・体力を足す」）。
+/// "oppPlayed" は相手がこのバトル中に手札からプレイしたカード（公開情報。スペルも含む。ローテーションの試合だけ記録がある）。
+/// 相手のデッキの型を、場と墓地に残らないカードからも読めるようにする（2026-12-13）
+pub const ZONES: [&str; 18] = [
     "myHand",
     "myHandBoost",
     "myBoard",
@@ -29,6 +31,7 @@ pub const ZONES: [&str; 17] = [
     "myDeck",
     "oppGrave",
     "myGrave",
+    "oppPlayed",
 ];
 /// 数値の入力（ZONES と同じく、モデルはこの並びの部分列を持つ）。
 /// "after" より後ろは場のフォロワーの合計とキーワードを持つ数（同上）。
@@ -1012,6 +1015,11 @@ fn encode_into<F: FnMut(usize, f64)>(
             .chain(me.destroyed_amulets.iter())
         {
             add(16, card_k(c), 1.0 / 3.0);
+        }
+    }
+    if net.zone_slot[17].is_some() {
+        for &c in opp.ext.played.iter() {
+            add(17, card_k(c), 1.0 / 3.0);
         }
     }
     let base = net.n_zones * v;

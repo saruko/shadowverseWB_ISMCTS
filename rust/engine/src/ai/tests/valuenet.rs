@@ -236,6 +236,35 @@ fn widened_model_with_zero_rows_matches_old_layout() {
 }
 
 #[test]
+fn opp_played_zone() {
+    // 相手が手札からプレイしたカード（公開情報）は "oppPlayed" に 1 枚 1/3 で入る。相手の側からは見えない（自分のプレイは入力にしない）
+    use crate::ai::valuenet::{SCALARS, ZONES};
+    let base = model(2, |_| 0.0, 0.7);
+    let v = base.vocab.len();
+    let n = ZONES.len() * v + SCALARS.len();
+    let net = ValueNet::new(RawValueNet {
+        zones: ZONES.iter().map(|s| s.to_string()).collect(),
+        scalars: SCALARS.iter().map(|s| s.to_string()).collect(),
+        w1: vec![0.0; n * base.hidden],
+        ..base
+    })
+    .expect("モデル");
+    let mut s = new_game(deck_at(0), deck_at(1), 5);
+    let c = s.players[1].deck.iter().next().expect("山札").card;
+    s.players[1].ext.played.make_mut().extend([c, c]);
+    let z = ZONES.iter().position(|x| *x == "oppPlayed").unwrap();
+    let at = z * v + net.card_vocab_idx(c).expect("vocab");
+    let value = |p: PlayerIndex| {
+        net.encode(&s, p, ValuePhase::End)
+            .into_iter()
+            .find(|x| x.0 == at)
+            .map(|x| x.1)
+    };
+    assert!((value(0).expect("oppPlayed") - 2.0 / 3.0).abs() < 1e-12);
+    assert_eq!(value(1), None);
+}
+
+#[test]
 fn stacked_layers() {
     // 隠れ層を重ねたモデル（npm run td -- init --hidden 4,4）: 単位行列の層を挟んでも補正は同じ（ReLU を 2 回かけても同じ）。
     // 大きさが合わなければ止める
