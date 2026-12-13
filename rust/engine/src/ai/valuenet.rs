@@ -1141,12 +1141,12 @@ fn read_vnbin_vec(cursor: &mut &[u8], count: usize, dtype: u8) -> Result<Vec<f32
     *cursor = rest;
     let mut out = Vec::with_capacity(count);
     if dtype == 1 {
-        for b in chunk.chunks_exact(4) {
-            out.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        for b in chunk.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(*b));
         }
     } else {
-        for b in chunk.chunks_exact(2) {
-            out.push(f16_to_f32(u16::from_le_bytes([b[0], b[1]])));
+        for b in chunk.as_chunks::<2>().0 {
+            out.push(f16_to_f32(u16::from_le_bytes(*b)));
         }
     }
     Ok(out)

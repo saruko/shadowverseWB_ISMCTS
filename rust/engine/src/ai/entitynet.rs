@@ -152,12 +152,12 @@ fn read_vec(cursor: &mut &[u8], count: usize, dtype: u8) -> Result<Vec<f32>, Str
     *cursor = rest;
     let mut out = Vec::with_capacity(count);
     if dtype == 1 {
-        for b in chunk.chunks_exact(4) {
-            out.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        for b in chunk.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(*b));
         }
     } else {
-        for b in chunk.chunks_exact(2) {
-            out.push(f16_to_f32(u16::from_le_bytes([b[0], b[1]])));
+        for b in chunk.as_chunks::<2>().0 {
+            out.push(f16_to_f32(u16::from_le_bytes(*b)));
         }
     }
     Ok(out)
@@ -176,15 +176,15 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let mut acc = [0.0f32; 8];
-    let mut ca = a.chunks_exact(8);
-    let mut cb = b.chunks_exact(8);
-    for (x, y) in (&mut ca).zip(&mut cb) {
+    let (ca, ra) = a.as_chunks::<8>();
+    let (cb, rb) = b.as_chunks::<8>();
+    for (x, y) in ca.iter().zip(cb) {
         for ((s, &xv), &yv) in acc.iter_mut().zip(x).zip(y) {
             *s += xv * yv;
         }
     }
     let mut tail = 0.0f32;
-    for (&x, &y) in ca.remainder().iter().zip(cb.remainder()) {
+    for (&x, &y) in ra.iter().zip(rb) {
         tail += x * y;
     }
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + tail
@@ -674,10 +674,9 @@ impl EntityNet {
                         }
                     }
                     let mut sum_e = 0.0f32;
-                    for j in 0..l_act {
-                        let e = (buf.scores[j] - max_s).exp();
-                        buf.scores[j] = e;
-                        sum_e += e;
+                    for s in &mut buf.scores[..l_act] {
+                        *s = (*s - max_s).exp();
+                        sum_e += *s;
                     }
                     let inv = 1.0 / sum_e;
                     let out_i = &mut buf.attn_out[i * d + h_off..i * d + h_off + head_dim];

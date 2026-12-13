@@ -186,14 +186,13 @@ fn has_temp_cost(h: &HandCard) -> bool {
 /// ターン終了時に切れる一時的な効果を消す
 fn clear_turn_effects(s: &mut GameState) {
     let turn = s.turn;
-    for p in 0..2 {
+    for pl in &mut s.players {
         // 消すものが無い場は書き換えない（ほかの局面と共有したままにする）
         // ローテーションで足したターン終了までの状態（docs/rules.md 12章）
-        let ext = &mut s.players[p].ext;
+        let ext = &mut pl.ext;
         if matches!(ext.leader_cap, Some((_, _, u)) if u != 0 && u <= turn) {
             ext.leader_cap = None;
         }
-        let pl = &mut s.players[p];
         if pl.hand.iter().any(has_temp_cost) {
             for h in pl.hand.make_mut().iter_mut() {
                 h.ext.temp_cost_mod = 0;
@@ -215,10 +214,10 @@ fn clear_turn_effects(s: &mut GameState) {
                         || matches!(c.cannot_attack_until, Some(u) if u <= turn)))
                 || board_turn_ext(c, turn)
         };
-        if !s.players[p].board.iter().any(changes) {
+        if !pl.board.iter().any(changes) {
             continue;
         }
-        for c in s.players[p].board.make_mut() {
+        for c in pl.board.make_mut() {
             c.temp_keywords = Kw::EMPTY;
             if c.is_follower {
                 c.temp_attack = 0;
