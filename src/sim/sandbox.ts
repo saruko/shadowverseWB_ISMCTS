@@ -8,6 +8,7 @@ import {
   cardOf,
   BOARD_LIMIT,
   createGame,
+  CREST_LIMIT,
   EVOLVE_BONUS,
   HAND_LIMIT,
   invariantViolations,
@@ -305,6 +306,9 @@ export function setEvolve(state: GameState, iid: number, evolve: EvolveState): G
 export function addCrest(state: GameState, p: PlayerIndex, crestId: string): GameState {
   const crest = CRESTS_BY_ID.get(crestId);
   if (!crest) throw new SandboxError(`未知のクレスト: ${crestId}`);
+  const pl = state.players[p];
+  if (pl.crests.some((c) => c.crestId === crestId)) throw new SandboxError(`同名のクレストは重ねて持てません: ${crest.name}`);
+  if (pl.crests.length + (pl.ext?.faith ? 1 : 0) >= CREST_LIMIT) throw new SandboxError(`クレストが上限（信仰を含めて ${CREST_LIMIT} 個）です`);
   return edit(state, (s) => {
     s.players[p].crests.push({ iid: s.nextIid++, crestId, countdown: crest.countdown ?? null, order: s.nextOrder++, usedOncePerTurn: {} });
   });

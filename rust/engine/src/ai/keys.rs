@@ -173,7 +173,8 @@ fn feff_eq(a: &FEff, b: &FEff) -> bool {
                 target: t2,
             },
         ) => a1 == a2 && t1 == t2,
-        (FEff::CombatEnd, FEff::CombatEnd)
+        (FEff::AttackAbilitiesEnd, FEff::AttackAbilitiesEnd)
+        | (FEff::CombatEnd, FEff::CombatEnd)
         | (FEff::EndTurn, FEff::EndTurn)
         | (FEff::Cleanup, FEff::Cleanup)
         | (FEff::StartTurn, FEff::StartTurn)

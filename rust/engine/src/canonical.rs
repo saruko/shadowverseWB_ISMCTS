@@ -223,6 +223,13 @@ fn player_canon(p: &PlayerState) -> String {
             join(&p.ext.played, |c| cid(*c).to_string(), ",")
         ));
     }
+    // 使い切っていないエクストラPP・解決中に消滅したカード（2026-12-13。無ければ書かない）
+    if p.ext.extra_pp_unspent {
+        out.push_str(";U");
+    }
+    if !p.ext.banished.is_empty() {
+        out.push_str(&format!(";N{}", join(&p.ext.banished, board_canon, ",")));
+    }
     // 相手に分からない捨てたカード（無ければ書かない）
     if !p.hidden_discards.is_empty() {
         out.push_str(&format!(

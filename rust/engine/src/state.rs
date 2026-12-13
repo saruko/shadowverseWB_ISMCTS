@@ -93,6 +93,8 @@ pub const LEADER_HP: i32 = 20;
 pub const INITIAL_HAND: usize = 4;
 pub const HAND_LIMIT: usize = 9;
 pub const BOARD_LIMIT: usize = 5;
+/// リーダーエリアに置けるクレストと信仰の合計（docs/rules.md 9章）
+pub const CREST_LIMIT: usize = 5;
 pub const MAX_PP: i32 = 10;
 pub const EP: i32 = 2;
 pub const SEP: i32 = 2;
@@ -161,7 +163,7 @@ pub enum Evolve {
 }
 
 /// 場のカード（フォロワーとアミュレットを 1 つの形で持つ。使わない項目は既定値）
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OnBoard {
     pub iid: Iid,
     pub card: CardIdx,
@@ -215,6 +217,8 @@ pub struct BoardExt {
     pub used_options: u16,
     /// 手札で【融合】していた
     pub fused: bool,
+    /// 【リアニメイト】で場に出て「死者」タイプが付いた（docs/rules.md 8章）
+    pub undead: bool,
 }
 
 impl BoardExt {
@@ -227,6 +231,12 @@ impl OnBoard {
     #[inline]
     pub fn has_keyword(&self, k: Kw) -> bool {
         self.keywords.has(k) || self.temp_keywords.has(k) || self.ext.timed_keywords.has(k)
+    }
+    /// 潜伏を失う（攻撃したとき・自分の能力でダメージを与えたとき。docs/rules.md 8章）
+    pub fn lose_ambush(&mut self) {
+        self.keywords = self.keywords.without(AMBUSH);
+        self.temp_keywords = self.temp_keywords.without(AMBUSH);
+        self.ext.timed_keywords = self.ext.timed_keywords.without(AMBUSH);
     }
     #[inline]
     pub fn attack_value(&self) -> i32 {
@@ -316,6 +326,10 @@ pub struct PlayerExt {
     /// このバトル中に自分が手札からプレイしたカード（カードの順。相手にも見える）。ルールには影響しない。
     /// 相手の AI が、こちらのデッキを推定するのに使う（OppDeckPrior、2026-12-11）
     pub played: Shared<CardIdx>,
+    /// このターンにエクストラPPを使い、増えた1点をまだ使い切っていない（このままターンを終えると使用が取り消される。docs/rules.md 4章）
+    pub extra_pp_unspent: bool,
+    /// 今の解決の中で自分の場から消滅したカードの、離れる直前の状態（「それを消滅して、コピーを出す」用。解決が終わると空にする）
+    pub banished: Vec<OnBoard>,
 }
 
 impl PlayerExt {
@@ -470,10 +484,14 @@ pub struct CtxExt {
     pub fused: bool,
     /// 能力を誘発させたカード（場・手札を離れていても分かるように）
     pub event_card: Option<CardIdx>,
+    /// 能力を誘発させたカードの元のコスト（アクセラレート・結晶でプレイして、本体と違うときだけ）
+    pub event_cost: Option<i32>,
     /// スロットに入れたカード（iid, カード, 持ち主）。場・手札を離れても選んだカードが分かるように
     pub slot_cards: Vec<(Iid, CardIdx, PlayerIndex)>,
     /// 能力の元が無くなったときの「順に1つ」「働いていないもの」の状態（カウントダウンで失ったクレスト・アミュレット）
     pub source_options: Option<(u8, u16)>,
+    /// 能力の元が無くなっていても働く（同じタイミングのカウントダウンで失ったカードの「自分のターン開始時」の能力。docs/rules.md 11章）
+    pub detached: bool,
 }
 
 impl Ctx {
@@ -516,7 +534,12 @@ impl Ctx {
 #[derive(Clone, Copy, Debug)]
 pub enum FEff {
     Dsl(&'static Effect),
-    Combat { attacker: Iid, target: Option<Iid> },
+    /// 【攻撃時】【交戦時】の能力の後（攻撃先を破壊していれば、誘発した能力より先にぶっとばし）
+    AttackAbilitiesEnd,
+    Combat {
+        attacker: Iid,
+        target: Option<Iid>,
+    },
     CombatEnd,
     EndTurn,
     Cleanup,
@@ -730,6 +753,19 @@ pub fn hand_state_changed(h: &HandCard) -> bool {
         || !h.fused_kinds.is_empty()
         || h.fused_this_turn
         || !h.ext.is_default()
+}
+
+/// カードの元のコスト。結晶として場に出た（プレイした）ものは、結晶のコスト（docs/rules.md 12章）
+pub fn original_cost(c: CardIdx, crystal: bool) -> i32 {
+    match &abilities_of(c).crystallize {
+        Some(a) if crystal => a.cost,
+        _ => card(c).cost,
+    }
+}
+
+/// 手札でのコスト h をプレイするのに要るPPの下限（エンハンスはコスト増加の影響を受けない。docs/rules.md 11章）
+pub fn least_play_cost(c: CardIdx, cost: i32) -> i32 {
+    card(c).enhance.map_or(cost, |e| cost.min(e))
 }
 
 pub fn hand_cost(h: &HandCard) -> i32 {
@@ -969,6 +1005,23 @@ impl GameState {
         b
     }
 
+    /// 結晶（カウントダウンアミュレット）として場に出すカードの実体を作る（docs/rules.md 12章）
+    pub fn new_crystal(&mut self, c: CardIdx, from: Option<&HandCard>) -> OnBoard {
+        let mut b = self.new_board_card(c, from);
+        b.is_follower = false;
+        b.ext.crystal = true;
+        b.keywords = Kw::EMPTY;
+        b.countdown = abilities_of(c)
+            .crystallize
+            .as_ref()
+            .and_then(|a| a.countdown);
+        b.attack = 0;
+        b.defense = 0;
+        b.max_defense = 0;
+        b.max_attacks = 0;
+        b
+    }
+
     /// 手札に加える。上限なら墓場へ。加えたら true
     pub fn add_hand_card(&mut self, p: PlayerIndex, c: HandCard) -> bool {
         let pl = &mut self.players[p];
@@ -1024,6 +1077,23 @@ impl GameState {
 
     pub fn can_add_to_board(&self, p: PlayerIndex) -> bool {
         self.players[p].board.len() < BOARD_LIMIT
+    }
+
+    /// クレストを持てるか（同名を持っていれば持てず、カウントダウンも変わらない。docs/rules.md 9章）
+    pub fn can_add_crest(&self, p: PlayerIndex, crest: CrestIdx) -> bool {
+        let pl = &self.players[p];
+        pl.crests.len() + (pl.ext.faith.is_some() as usize) < CREST_LIMIT
+            && pl.crests.iter().all(|c| c.crest != crest)
+    }
+
+    /// p のPPを払う
+    pub fn spend_pp(&mut self, p: PlayerIndex, amount: i32) {
+        let pl = &mut self.players[p];
+        pl.pp -= amount;
+        // エクストラPPが無ければ払えなかったところまで使ったら、使用した扱いになる（docs/rules.md 4章）
+        if pl.pp <= 0 {
+            pl.ext.extra_pp_unspent = false;
+        }
     }
 }
 

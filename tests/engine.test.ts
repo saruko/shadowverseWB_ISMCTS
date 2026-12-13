@@ -186,6 +186,17 @@ describe("プレイ", () => {
     expect(playCost(fighter, 3)).toBe(2);
     expect(playCost(fighter, 4)).toBe(4);
     expect(playCost(fighter, 10)).toBe(4);
+    // コスト増加の影響を受けない: 2→5 になっていても、4PP あればエンハンスの 4 でプレイできる
+    const s = started();
+    const p = s.active;
+    const h = { ...newHandCard(s, fighter.id), costMod: 3 };
+    expect(playCost(fighter, 3, h)).toBe(5);
+    expect(playCost(fighter, 4, h)).toBe(4);
+    s.players[p].hand.push(h);
+    s.players[p].pp = s.players[p].maxPp = 4;
+    const t = applyAction(s, { type: "play", iid: h.iid });
+    expect(t.players[p].pp).toBe(0);
+    expect(t.players[p].board[0]).toMatchObject({ attack: 5, defense: 5 });
   });
 });
 
@@ -473,6 +484,14 @@ describe("エクストラPP", () => {
     const s = endTurn(started());
     return { s, second: s.active };
   }
+  /** 増えた1点も使い切る（1ターン目の 2 PP で 2 コストのフォロワーをプレイする） */
+  function spendAll(s: GameState, p: PlayerIndex) {
+    const h = newHandCard(s, id("アンストッパブルガンナー"));
+    s.players[p].hand.push(h);
+    const t = applyAction(s, { type: "play", iid: h.iid });
+    expect(t.players[p].pp).toBe(0);
+    return t;
+  }
 
   it("後攻だけが使え、先攻は使えない", () => {
     const s = started();
@@ -492,12 +511,28 @@ describe("エクストラPP", () => {
 
   it("自分の6ターン目の開始時に使用権が復活する", () => {
     let { s, second } = secondPlayersTurn();
-    s = applyAction(s, { type: "extraPp" });
+    s = spendAll(applyAction(s, { type: "extraPp" }), second);
     while (s.players[second].turnCount < 5) s = endTurn(endTurn(s));
     expect(s.players[second].extraPpAvailable).toBe(false);
     s = endTurn(endTurn(s));
     expect(s.players[second].turnCount).toBe(6);
     expect(s.players[second].extraPpAvailable).toBe(true);
+  });
+
+  it("PPが余ったままターンを終えると使用が取り消され、次の自分のターンにまた使える", () => {
+    const { s, second } = secondPlayersTurn();
+    const t = endTurn(applyAction(s, { type: "extraPp" }));
+    expect(t.players[second].extraPpAvailable).toBe(true);
+    const u = endTurn(t);
+    expect(u.players[second]).toMatchObject({ pp: 2, maxPp: 2 });
+    expect(has(u, { type: "extraPp" })).toBe(true);
+  });
+
+  it("増えた1点まで使い切った後に回復してPPが余っても、使用した扱いになる", () => {
+    const { s, second } = secondPlayersTurn();
+    const t = spendAll(applyAction(s, { type: "extraPp" }), second);
+    t.players[second].pp = 1;
+    expect(endTurn(t).players[second].extraPpAvailable).toBe(false);
   });
 
   it("使わずに6ターン目を迎えても使用権は重ならない", () => {

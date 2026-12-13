@@ -25,7 +25,7 @@ import {
   banish,
   buff,
   choose,
-  copy,
+  exactCopy,
   count,
   countAtLeast,
   crest,
@@ -411,8 +411,8 @@ export const ROYAL_ROT: Record<string, CardAbilities> = {
     abilities: [spell(summon(CLUE), when(actedThisTurn(true), [summon(NEWSBOY)]))],
   },
   [id(NEWSBOY)]: {
-    // 「これのコピー」は同名のカード（手札で入れ替え・+1/+0 した攻撃力・体力は写さない）
-    abilities: [swapInHand, fanfare(when(ENHANCED, [copy(FROM_THIS, 1, "board")])), lastWords(summon(CLUE))],
+    // 「これのコピー」は、手札で入れ替え・+1/+0 した攻撃力・体力も引き継ぐ
+    abilities: [swapInHand, fanfare(when(ENHANCED, [exactCopy(FROM_THIS, 1, "board")])), lastWords(summon(CLUE))],
   },
   [id("表裏の現場検証")]: {
     abilities: [spell(choose(oppFollowers()), when(actedThisTurn(true), [damage(slot(), 10)], [damage(slot(), 5)]))],
@@ -457,10 +457,10 @@ export const ROYAL_ROT: Record<string, CardAbilities> = {
   [id("表裏探偵・ノー・ライフ")]: {
     abilities: [
       swapInHand,
-      // 「これのコピー」は同名のカード（元の 5/6）。比べるのはコピーを出した後のこれ（場に出た後）の攻撃力と体力。
+      // 「これのコピー」は、手札で入れ替え・+1/+0 した攻撃力・体力も引き継ぐ。比べるのはコピーを出した後のこれの攻撃力と体力。
       // 等しいならどちらも働かない
       fanfare(
-        copy(FROM_THIS, 1, "board", { slot: "c" }),
+        exactCopy(FROM_THIS, 1, "board", { slot: "c" }),
         when(valueAtLeast(sub(THIS_DEFENSE, THIS_ATTACK), 1), [grant(slot("c"), ["bane"]), grant(THIS, ["drain"])]),
         when(valueAtLeast(sub(THIS_ATTACK, THIS_DEFENSE), 1), [grant(slot("c"), ["ward"]), grant(THIS, ["storm"])]),
       ),

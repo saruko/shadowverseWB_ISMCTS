@@ -7,6 +7,11 @@ use crate::state::*;
 
 // ---- 対象 ----
 
+/// タイプ t を持つか（【リアニメイト】で場に出たフォロワーは「死者」も持つ。docs/rules.md 8章）
+fn has_tribe(cd: &Card, board: Option<&OnBoard>, t: TribeId) -> bool {
+    cd.tribes.contains(&t) || (t == data().undead_tribe && board.is_some_and(|b| b.ext.undead))
+}
+
 pub fn card_matches(s: &GameState, ctx: &Ctx, iid: Iid, filter: Option<&CardFilter>) -> bool {
     let Some(f) = filter else { return true };
     if f.exclude_self && iid == ctx.source {
@@ -24,19 +29,16 @@ pub fn card_matches(s: &GameState, ctx: &Ctx, iid: Iid, filter: Option<&CardFilt
         _ => return false,
     };
     let cd = card(cid);
+    let crystal = board.is_some_and(|b| b.ext.crystal);
     if let Some(t) = f.ctype {
         // 場の結晶はアミュレット（docs/rules.md 12章）
-        let ctype = if board.is_some_and(|b| b.ext.crystal) {
-            CardType::Amulet
-        } else {
-            cd.ctype
-        };
+        let ctype = if crystal { CardType::Amulet } else { cd.ctype };
         if ctype != t {
             return false;
         }
     }
     if let Some(t) = f.tribe {
-        if !cd.tribes.contains(&t) {
+        if !has_tribe(cd, board, t) {
             return false;
         }
     }
@@ -52,7 +54,7 @@ pub fn card_matches(s: &GameState, ctx: &Ctx, iid: Iid, filter: Option<&CardFilt
     }
     let cost = match hand {
         Some(h) => hand_cost(h),
-        None => cd.cost,
+        None => original_cost(cid, crystal),
     };
     if let Some(m) = f.cost_max {
         if cost > m {
@@ -95,10 +97,12 @@ pub fn card_matches(s: &GameState, ctx: &Ctx, iid: Iid, filter: Option<&CardFilt
     } else if f.keyword.is_some() || f.defense_max.is_some() || f.not_evolved {
         return false;
     }
-    extra_matches(s, ctx, iid, cid, cost, board, hand.map(|h| h.keywords), f)
+    let hand_kw = hand.map(|h| h.keywords);
+    extra_matches(s, ctx, iid, cid, cost, crystal, board, hand_kw, f)
 }
 
-/// ローテーションで足した条件（docs/rules.md 12章）。cost は今のコスト（手札・山札では変化したコスト）
+/// ローテーションで足した条件（docs/rules.md 12章）。cost は今のコスト（手札・山札では変化したコスト）、
+/// crystal は結晶（場にある・破壊された）かどうか
 #[allow(clippy::too_many_arguments)]
 fn extra_matches(
     s: &GameState,
@@ -106,6 +110,7 @@ fn extra_matches(
     iid: Iid,
     cid: CardIdx,
     cost: i32,
+    crystal: bool,
     board: Option<&OnBoard>,
     hand_kw: Option<Kw>,
     f: &CardFilter,
@@ -117,7 +122,7 @@ fn extra_matches(
     if f.cost_in.as_ref().is_some_and(|v| !v.contains(&cost)) {
         return false;
     }
-    let oc = cd.cost;
+    let oc = original_cost(cid, crystal);
     if f.original_cost_min.is_some_and(|m| oc < m)
         || f.original_cost_max.is_some_and(|m| oc > m)
         || f.original_cost_eq.is_some_and(|m| oc != m)
@@ -132,7 +137,7 @@ fn extra_matches(
             return false;
         }
     }
-    if f.not_tribe.is_some_and(|t| cd.tribes.contains(&t)) {
+    if f.not_tribe.is_some_and(|t| has_tribe(cd, board, t)) {
         return false;
     }
     if f.exclude_event && ctx.event == Some(iid) {
@@ -142,7 +147,7 @@ fn extra_matches(
         return false;
     }
     if let Some(k) = f.card_keyword {
-        let has = cd.keywords.has(k)
+        let has = (!crystal && cd.keywords.has(k))
             || hand_kw.is_some_and(|h| h.has(k))
             || board.is_some_and(|b| b.has_keyword(k));
         if !has {
@@ -152,10 +157,14 @@ fn extra_matches(
     if f.has_last_words {
         let lw = match board {
             Some(b) => b.abilities().any(|a| a.trigger.on() == On::LastWords),
-            None => abilities_of(cid)
-                .abilities
-                .iter()
-                .any(|a| a.trigger.on() == On::LastWords),
+            None => {
+                let ab = abilities_of(cid);
+                let own = match &ab.crystallize {
+                    Some(c) if crystal => &c.abilities,
+                    _ => &ab.abilities,
+                };
+                own.iter().any(|a| a.trigger.on() == On::LastWords)
+            }
         };
         if !lw {
             return false;
@@ -178,16 +187,29 @@ fn extra_matches(
 
 /// カードの種類だけで判定できる条件（場・手札にないカード: 破壊されたカード、場に出た記録、プレイしたカード等）
 pub fn card_idx_matches(s: &GameState, ctx: &Ctx, cid: CardIdx, f: Option<&CardFilter>) -> bool {
+    idx_matches(s, ctx, cid, false, f)
+}
+
+/// card_idx_matches のうち、結晶（アミュレット）として判定できるもの（破壊された結晶。docs/rules.md 12章）
+fn idx_matches(
+    s: &GameState,
+    ctx: &Ctx,
+    cid: CardIdx,
+    crystal: bool,
+    f: Option<&CardFilter>,
+) -> bool {
     let Some(f) = f else { return true };
     let cd = card(cid);
-    if f.ctype.is_some_and(|t| cd.ctype != t)
+    let ctype = if crystal { CardType::Amulet } else { cd.ctype };
+    let cost = original_cost(cid, crystal);
+    if f.ctype.is_some_and(|t| ctype != t)
         || f.tribe.is_some_and(|t| !cd.tribes.contains(&t))
         || f.class.is_some_and(|c| cd.class != c)
         || f.ids.as_ref().is_some_and(|ids| !ids.contains(&cid))
-        || f.cost_max.is_some_and(|m| cd.cost > m)
+        || f.cost_max.is_some_and(|m| cost > m)
         || f.defense_max
-            .is_some_and(|m| cd.ctype == CardType::Follower && cd.defense > m)
-        || f.keyword.is_some_and(|k| !cd.keywords.has(k))
+            .is_some_and(|m| ctype == CardType::Follower && cd.defense > m)
+        || f.keyword.is_some_and(|k| crystal || !cd.keywords.has(k))
         || (f.spellboost
             && !abilities_of(cid)
                 .abilities
@@ -199,14 +221,14 @@ pub fn card_idx_matches(s: &GameState, ctx: &Ctx, cid: CardIdx, f: Option<&CardF
         return false;
     }
     if let Some(v) = &f.cost_eq {
-        if cd.cost != eval_value(s, ctx, v) {
+        if cost != eval_value(s, ctx, v) {
             return false;
         }
     }
     if f.evolved || f.super_evolved || f.damaged || f.not_attacked || f.not_evolved {
         return false;
     }
-    extra_matches(s, ctx, -1, cid, cd.cost, None, None, f)
+    extra_matches(s, ctx, -1, cid, cost, crystal, None, None, f)
 }
 
 fn side_players(s: &GameState, ctx: &Ctx, side: Side) -> ([PlayerIndex; 2], usize) {
@@ -390,42 +412,34 @@ fn resolve_into(s: &GameState, ctx: &Ctx, t: &Target, out: &mut Vec<Iid>) {
     }
 }
 
-/// 相手のカードを能力で選ぶ場合の制限（潜伏・オーラ、「相手は能力でこれしか選べない」）
+/// 相手のカードを能力で選ぶ場合の制限（潜伏・オーラと、土の印・証拠のアミュレット）
 fn selectable(s: &GameState, chooser: PlayerIndex, ids: Vec<Iid>) -> Vec<Iid> {
     let opp = opponent(chooser);
-    let is_opp = |id: Iid| {
-        if is_leader(id) {
-            leader_owner(id) == opp
-        } else {
-            s.find_board(id).map(|(p, _)| p) == Some(opp)
-        }
-    };
-    // 【潜伏】【オーラ】と、証拠・アミュレット（相手の能力で選ばれない。docs/rules.md 12章）
-    let blocked = |id: Iid| {
-        s.board_card(id)
-            .map(|c| c.has_keyword(AMBUSH) || c.has_keyword(AURA) || c.evidence.is_some())
-            .unwrap_or(false)
-    };
-    let only: Vec<Iid> = ids
+    ids.into_iter()
+        .filter(|&id| match s.find_board(id) {
+            // 【潜伏】【オーラ】と、土の印・証拠のアミュレットは、相手の能力で選ばれない（docs/rules.md 8章・12章）
+            Some((p, i)) if p == opp => {
+                let c = &s.players[p].board[i];
+                !(c.has_keyword(AMBUSH)
+                    || c.has_keyword(AURA)
+                    || c.sigils.is_some()
+                    || c.evidence.is_some())
+            }
+            _ => true,
+        })
+        .collect()
+}
+
+/// 候補のうち、先に選ばなければならないカード（「相手は能力でこれしか選べない」を持つ相手のカード。docs/rules.md 11章）
+fn must_choose(s: &GameState, chooser: PlayerIndex, candidates: &[Iid]) -> Vec<Iid> {
+    let board = &s.players[opponent(chooser)].board;
+    candidates
         .iter()
         .copied()
         .filter(|&id| {
-            is_opp(id)
-                && !blocked(id)
-                && s.board_card(id)
-                    .map(|c| abilities_of(c.card).only_selectable)
-                    .unwrap_or(false)
-        })
-        .collect();
-    ids.into_iter()
-        .filter(|&id| {
-            if !is_opp(id) {
-                return true;
-            }
-            if blocked(id) {
-                return false;
-            }
-            only.is_empty() || only.contains(&id)
+            board
+                .iter()
+                .any(|c| c.iid == id && c.statics().is_some_and(|a| a.only_selectable))
         })
         .collect()
 }
@@ -547,7 +561,7 @@ fn entity_stat(s: &GameState, ctx: &Ctx, id: Iid, stat: CardStat) -> i32 {
         return match stat {
             CardStat::Attack => b.attack_value(),
             CardStat::Defense => b.defense,
-            CardStat::Cost | CardStat::OriginalCost => card(b.card).cost,
+            CardStat::Cost | CardStat::OriginalCost => original_cost(b.card, b.ext.crystal),
         };
     }
     if let Some(h) = s.hand_card(id) {
@@ -558,6 +572,12 @@ fn entity_stat(s: &GameState, ctx: &Ctx, id: Iid, stat: CardStat) -> i32 {
             CardStat::Cost => hand_cost(h),
             CardStat::OriginalCost => cd.cost,
         };
+    }
+    // アクセラレートでプレイしたカードは、その形のコストが元のコスト（docs/rules.md 12章）
+    if let (Some(c), CardStat::Cost | CardStat::OriginalCost) = (ctx.ext.event_cost, stat) {
+        if ctx.event == Some(id) {
+            return c;
+        }
     }
     let known = ctx
         .ext
@@ -787,27 +807,48 @@ fn use_once(used: &mut Vec<(u8, i32)>, key: u8, turn_id: i32) -> bool {
 /// 誘発の判定の結果: None なら誘発しない。Some(event) は文脈の event を上書きする（Some(None) は上書きしない）
 type Matched = Option<Option<Iid>>;
 
-/// プレイヤー p のクレスト（古い順）→場（古い順）のうち、条件を満たす能力を誘発させる
+/// プレイヤー p の信仰→クレスト（古い順）→場（古い順）→手札→デッキのうち、条件を満たす能力を誘発させる
 fn fire_side(
     s: &mut GameState,
     p: PlayerIndex,
-    matcher: impl FnMut(&GameState, &Trigger, Iid) -> Matched,
-) {
-    fire_side_parts(s, p, true, true, matcher);
-}
-
-/// fire_side のうち、クレスト（crests）と、場・信仰・手札・デッキ（rest）のどちらを見るか選べるもの（ターン開始時の処理順用）
-fn fire_side_parts(
-    s: &mut GameState,
-    p: PlayerIndex,
-    crests: bool,
-    rest: bool,
     mut matcher: impl FnMut(&GameState, &Trigger, Iid) -> Matched,
 ) {
+    fire_side_but_deck(s, p, &mut matcher);
+    fire_deck(s, p, &mut matcher);
+}
+
+/// fire_side のうち、デッキ以外
+fn fire_side_but_deck(
+    s: &mut GameState,
+    p: PlayerIndex,
+    mut matcher: impl FnMut(&GameState, &Trigger, Iid) -> Matched,
+) {
+    // 信仰はクレストと同じリーダーエリアの能力で、対戦の開始時に付くので一番古い（docs/rules.md 11章）
+    if let Some(f) = &s.players[p].ext.faith {
+        let (iid, fc, n_granted) = (f.iid, f.card, f.granted.len());
+        let base: &'static [Ability] = abilities_of(fc)
+            .faith
+            .as_ref()
+            .map(|d| d.abilities.as_slice())
+            .unwrap_or(&[]);
+        for i in 0..base.len() + n_granted {
+            let ability: &'static Ability = if i < base.len() {
+                &base[i]
+            } else {
+                s.players[p].ext.faith.as_ref().unwrap().granted[i - base.len()]
+            };
+            let Some(event) = matcher(s, &ability.trigger, iid) else {
+                continue;
+            };
+            let mut ctx = Ctx::new(p, iid);
+            ctx.event = event;
+            queue(s, ability, ctx);
+        }
+    }
     let turn_id = s.players[p].turn_count;
     // 誘発の判定は状態を変えないので、クレストと場をそれぞれ並べ替えた順に見ていく
     let crest_perm = order_perm(s.players[p].crests.iter().map(|c| c.order));
-    let n_crests = if crests { s.players[p].crests.len() } else { 0 };
+    let n_crests = s.players[p].crests.len();
     for k in 0..n_crests {
         let ci = crest_perm.as_ref().map(|v| v[k]).unwrap_or(k);
         let (iid, crest_idx) = {
@@ -831,9 +872,6 @@ fn fire_side_parts(
             ctx.event = event;
             queue(s, ability, ctx);
         }
-    }
-    if !rest {
-        return;
     }
     let board_perm = order_perm(s.players[p].board.iter().map(|c| c.order));
     let n_board = s.players[p].board.len();
@@ -875,28 +913,6 @@ fn fire_side_parts(
             queue(s, ability, ctx);
         }
     }
-    // 信仰（docs/rules.md 12章）
-    if let Some(f) = &s.players[p].ext.faith {
-        let (iid, fc, n_granted) = (f.iid, f.card, f.granted.len());
-        let base: &'static [Ability] = abilities_of(fc)
-            .faith
-            .as_ref()
-            .map(|d| d.abilities.as_slice())
-            .unwrap_or(&[]);
-        for i in 0..base.len() + n_granted {
-            let ability: &'static Ability = if i < base.len() {
-                &base[i]
-            } else {
-                s.players[p].ext.faith.as_ref().unwrap().granted[i - base.len()]
-            };
-            let Some(event) = matcher(s, &ability.trigger, iid) else {
-                continue;
-            };
-            let mut ctx = Ctx::new(p, iid);
-            ctx.event = event;
-            queue(s, ability, ctx);
-        }
-    }
     // 「手札で働く」
     let d = data();
     for hi in 0..s.players[p].hand.len() {
@@ -918,7 +934,15 @@ fn fire_side_parts(
             queue(s, ability, ctx);
         }
     }
-    // 「デッキで働く」（同じタイミングで働く同名カードは1枚だけ）
+}
+
+/// fire_side のうち、「デッキで働く」能力（直接召喚。同じタイミングで働く同名カードは1枚だけ）
+fn fire_deck(
+    s: &mut GameState,
+    p: PlayerIndex,
+    mut matcher: impl FnMut(&GameState, &Trigger, Iid) -> Matched,
+) {
+    let d = data();
     let mut seen: Vec<CardIdx> = Vec::new();
     for di in 0..s.players[p].deck.len() {
         let r = s.players[p].deck[di];
@@ -974,7 +998,17 @@ pub fn board_abilities_on(c: &OnBoard, on: On) -> Vec<&'static Ability> {
 // ---- 場への出入り ----
 
 /// カードを場に出す（場が満杯なら出さない）。出したら true
-pub fn enter_board(s: &mut GameState, p: PlayerIndex, mut c: OnBoard) -> bool {
+pub fn enter_board(s: &mut GameState, p: PlayerIndex, c: OnBoard) -> bool {
+    let iid = c.iid;
+    if !place_on_board(s, p, c) {
+        return false;
+    }
+    fire_entered(s, p, iid);
+    true
+}
+
+/// enter_board の前半: 場に置き、そのカード自身の「場に出たとき」を誘発させる
+pub fn place_on_board(s: &mut GameState, p: PlayerIndex, mut c: OnBoard) -> bool {
     if !s.can_add_to_board(p) {
         return false;
     }
@@ -1014,6 +1048,11 @@ pub fn enter_board(s: &mut GameState, p: PlayerIndex, mut c: OnBoard) -> bool {
     for a in enter {
         queue(s, a, Ctx::new(p, iid));
     }
+    true
+}
+
+/// enter_board の後半: カード iid が場に出たことに反応する、ほかのカードの能力を誘発させる
+pub fn fire_entered(s: &mut GameState, p: PlayerIndex, iid: Iid) {
     fire_side(s, p, |s, t, src| match t {
         Trigger::AllyEnter { filter }
             if src != iid && card_matches(s, &Ctx::new(p, src), iid, filter.as_ref()) =>
@@ -1031,8 +1070,6 @@ pub fn enter_board(s: &mut GameState, p: PlayerIndex, mut c: OnBoard) -> bool {
         }
         _ => None,
     });
-    let _ = cid;
-    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1059,8 +1096,19 @@ pub fn leave_board(s: &mut GameState, iid: Iid, mut reason: LeaveReason) {
         reason = LeaveReason::Banish;
     }
     let is_follower = s.board_card(iid).unwrap().is_follower;
-    // 破壊されたときの誘発は、離れる前の状態で条件を判定する
+    // 破壊されたときの誘発は、離れる前の状態で条件を判定する。これ自身のラストワードが先（docs/rules.md 11章）
     if reason == LeaveReason::Destroy {
+        let c = s.board_card(iid).unwrap();
+        let last_words = board_abilities_on(c, On::LastWords);
+        let attack = if is_follower { c.attack_value() } else { 0 };
+        for a in last_words {
+            let mut ctx = Ctx::new(p, iid);
+            ctx.source_attack = attack;
+            if s.players[p].ext.rotation {
+                ctx.ext.source_card = Some(cid);
+            }
+            queue(s, a, ctx);
+        }
         // アミュレットは filter.type がアミュレットの能力だけ（docs/rules.md 12章）
         let kind_ok = |filter: &Option<CardFilter>| {
             is_follower || filter.as_ref().and_then(|f| f.ctype) == Some(CardType::Amulet)
@@ -1125,6 +1173,13 @@ pub fn leave_board(s: &mut GameState, iid: Iid, mut reason: LeaveReason) {
         .position(|c| c.iid == iid)
         .unwrap();
     let c = s.players[p].board.make_mut().remove(idx);
+    // 場を離れたカードの、まだ解決を始めていない能力は働かない（docs/rules.md 11章。例: 【攻撃時】で破壊された相手の【交戦時】）
+    s.stack
+        .retain(|f| f.pc != 0 || f.ctx.source != iid || !matches!(f.effects, Effects::Dsl(_)));
+    // 消滅したカードのコピーを出す能力のために、離れる直前の状態を残す
+    if reason == LeaveReason::Banish && s.players.iter().any(|q| q.ext.rotation) {
+        s.players[p].ext.banished.push(c.clone());
+    }
 
     match reason {
         LeaveReason::Destroy => {
@@ -1141,14 +1196,6 @@ pub fn leave_board(s: &mut GameState, iid: Iid, mut reason: LeaveReason) {
                 });
             } else {
                 pl.destroyed_amulets.make_mut().push(c.card);
-            }
-            for a in board_abilities_on(&c, On::LastWords) {
-                let mut ctx = Ctx::new(p, c.iid);
-                ctx.source_attack = if c.is_follower { c.attack_value() } else { 0 };
-                if s.players[p].ext.rotation {
-                    ctx.ext.source_card = Some(c.card);
-                }
-                queue(s, a, ctx);
             }
         }
         LeaveReason::Bounce => {
@@ -1172,12 +1219,13 @@ pub fn leave_board(s: &mut GameState, iid: Iid, mut reason: LeaveReason) {
     }
 }
 
-/// 超進化したフォロワーは持ち主のターン中、効果で破壊されない
+/// 能力で破壊されないか: 持ち主のターン中の超進化フォロワー、「能力によって破壊できない」、【土の印】アミュレット
 pub fn immune_to_effect_destroy(s: &GameState, iid: Iid) -> bool {
     match s.find_board(iid) {
         Some((p, i)) => {
             let c = &s.players[p].board[i];
             (c.evolve == Evolve::SuperEvolved && p == s.active)
+                || c.sigils.is_some()
                 || c.statics().is_some_and(|a| a.indestructible)
         }
         None => false,
@@ -1272,6 +1320,17 @@ pub fn damage_entity(s: &mut GameState, id: Iid, amount: i32) {
     }
 }
 
+/// 能力でダメージを与えたカードは潜伏を失う（与えた値が0でも。docs/rules.md 8章）
+fn source_loses_ambush(s: &mut GameState, ctx: &Ctx) {
+    if s.board_card(ctx.source)
+        .is_some_and(|c| c.has_keyword(AMBUSH))
+    {
+        if let Some(c) = s.board_card_mut(ctx.source) {
+            c.lose_ambush();
+        }
+    }
+}
+
 pub fn heal_leader(s: &mut GameState, p: PlayerIndex, amount: i32) {
     let pl = &mut s.players[p];
     let healed = pl.leader_max_hp.min(pl.leader_hp + amount) - pl.leader_hp;
@@ -1279,6 +1338,19 @@ pub fn heal_leader(s: &mut GameState, p: PlayerIndex, amount: i32) {
         return;
     }
     pl.leader_hp += healed;
+    fire_leader_healed(s, p);
+}
+
+/// 【ドレイン】の回復。与えたダメージが0でも「0点を回復した」ことになり、「回復したとき」が働く（docs/rules.md 11章）
+pub fn drain_leader(s: &mut GameState, p: PlayerIndex, dealt: i32) {
+    if dealt > 0 {
+        heal_leader(s, p, dealt);
+    } else {
+        fire_leader_healed(s, p);
+    }
+}
+
+fn fire_leader_healed(s: &mut GameState, p: PlayerIndex) {
     fire_side(s, p, |_, t, _| {
         if matches!(t, Trigger::LeaderHealed) {
             Some(None)
@@ -1323,6 +1395,7 @@ pub fn evolve_follower(s: &mut GameState, p: PlayerIndex, iid: Iid, kind: Evolve
     for a in super_evolved {
         queue(s, a, Ctx::new(p, iid));
     }
+    fire_buffed(s, iid);
     // このバトル中の進化の回数・手札の奥義ゲージ（docs/rules.md 12章）
     if s.players[p].ext.rotation {
         s.players[p].ext.evolved_count += 1;
@@ -1355,6 +1428,25 @@ pub fn evolve_follower(s: &mut GameState, p: PlayerIndex, iid: Iid, kind: Evolve
     });
 }
 
+/// 「これの攻撃力か体力が場で+されたとき」（能力による+と、進化・超進化の+。docs/rules.md 12章）
+fn fire_buffed(s: &mut GameState, iid: Iid) {
+    let Some((p, i)) = s.find_follower(iid) else {
+        return;
+    };
+    let turn_id = s.players[p].turn_count;
+    let buffed = board_abilities_on(&s.players[p].board[i], On::Buffed);
+    for (k, a) in buffed.into_iter().enumerate() {
+        if a.once_per_own_turn {
+            let key = 200u8.wrapping_add(k as u8);
+            let used = &mut s.players[p].board.make_mut()[i].used_once;
+            if !use_once(used, key, turn_id) {
+                continue;
+            }
+        }
+        queue(s, a, Ctx::new(p, iid));
+    }
+}
+
 /// カードを引いた後の誘発（「これを引いたとき」「自分がカードを引いたとき」。マリガンでは働かない）
 pub fn after_draw(s: &mut GameState, p: PlayerIndex, drawn: &[Iid]) {
     if s.phase != Phase::Main {
@@ -1383,7 +1475,7 @@ pub fn after_draw(s: &mut GameState, p: PlayerIndex, drawn: &[Iid]) {
     }
 }
 
-/// 自分がカードをプレイしたときの誘発。played_as はプレイした形（アクセラレートならスペル）
+/// 自分がカードをプレイしたときの誘発。played_as はプレイした形（アクセラレートならスペル）、cost はその形での元のコスト
 pub fn fire_ally_play(
     s: &mut GameState,
     p: PlayerIndex,
@@ -1391,6 +1483,7 @@ pub fn fire_ally_play(
     cid: CardIdx,
     played_as: CardType,
     enhanced: bool,
+    cost: i32,
 ) {
     fire_side(s, p, |s, t, src| match t {
         Trigger::AllyPlay {
@@ -1419,23 +1512,27 @@ pub fn fire_ally_play(
         }
         _ => None,
     });
-    // event のカードが場・手札を離れても分かるように（スペル等）
+    note_event_card(s, p, iid, cid, cost);
+}
+
+/// 誘発待ちのうち iid が誘発させた能力に、そのカードと元のコストを写す（場・手札を離れても分かるように。スペル等）
+pub fn note_event_card(s: &mut GameState, p: PlayerIndex, iid: Iid, cid: CardIdx, cost: i32) {
     if !s.players[p].ext.rotation {
         return;
     }
     for q in s.queue.iter_mut() {
         if q.ctx.event == Some(iid) && q.ctx.ext.event_card.is_none() {
             q.ctx.ext.event_card = Some(cid);
+            q.ctx.ext.event_cost = (cost != card(cid).cost).then_some(cost);
         }
     }
 }
 
-/// 攻撃するときの誘発（自分・相手のフォロワーが攻撃するとき）。誘発待ちに入れたものを返す（戦闘より先に解決するため）
-pub fn fire_attack_triggers(s: &mut GameState, attacker: Iid, to_leader: bool) -> Vec<Queued> {
+/// 攻撃するときの誘発（自分・相手のフォロワーが攻撃するとき）。誘発待ちは戦闘より先に解決する
+pub fn fire_attack_triggers(s: &mut GameState, attacker: Iid, to_leader: bool) {
     let Some((p, _)) = s.find_board(attacker) else {
-        return Vec::new();
+        return;
     };
-    let before = s.queue.len();
     fire_side(s, p, |s, t, src| match t {
         Trigger::AllyAttack {
             filter,
@@ -1461,7 +1558,6 @@ pub fn fire_attack_triggers(s: &mut GameState, attacker: Iid, to_leader: bool) -
         }
         _ => None,
     });
-    s.queue.drain(before..).collect()
 }
 
 /// 自分が【土の秘術】したときの誘発
@@ -1505,26 +1601,156 @@ fn source_options<'a>(s: &'a mut GameState, ctx: &'a mut Ctx) -> Option<(&'a mut
     ctx.ext.source_options.as_mut().map(|(c, u)| (c, u))
 }
 
-/// 誘発待ちのうち元が iid の能力に、「順に1つ」「働いていないもの」の状態を写す（元が先に無くなっても分かるように）
-pub fn keep_source_options(s: &mut GameState, iid: Iid, cycle: u8, used: u16) {
-    if cycle == 0 && used == 0 {
-        return;
-    }
+/// 誘発待ちのうち元が iid の能力を、元が先に無くなっても働くようにする（同じタイミングのカウントダウンで失うとき。
+/// docs/rules.md 11章）。「順に1つ」「働いていないもの」の状態も写す
+pub fn detach_source(s: &mut GameState, iid: Iid, cycle: u8, used: u16) {
     for q in s.queue.iter_mut() {
         if q.ctx.source == iid {
-            q.ctx.ext.source_options = Some((cycle, used));
+            q.ctx.ext.detached = true;
+            if cycle != 0 || used != 0 {
+                q.ctx.ext.source_options = Some((cycle, used));
+            }
         }
     }
 }
 
-/// copy・transform の元のカードを count 枚（kinds なら違う種類）選ぶ
+/// 誘発待ちの能力の発生源が残っているか（残っていなければ働かない。docs/rules.md 11章）
+fn source_remains(s: &GameState, q: &Queued) -> bool {
+    // 場・リーダーエリアで働く能力ではないもの（手札・デッキで働く能力、場を離れたときの能力）は見ない
+    if q.ability.zone.is_some()
+        || q.ctx.ext.detached
+        || matches!(
+            q.ability.trigger.on(),
+            On::LastWords
+                | On::Banished
+                | On::Spellboost
+                | On::AllyLeaveInHand
+                | On::Drawn
+                | On::Discarded
+                | On::Fused
+        )
+    {
+        return true;
+    }
+    let id = q.ctx.source;
+    s.find_board(id).is_some()
+        || find_crest(s, id).is_some()
+        || s.players
+            .iter()
+            .any(|pl| pl.ext.faith.as_ref().is_some_and(|f| f.iid == id))
+}
+
+/// 「コピー」の元（状態を引き継ぐ）と、「同名のカード」の元（カードだけ）。docs/rules.md 11章「コピー」
+enum CopyOf {
+    Card(CardIdx),
+    /// 破壊された結晶（場に出すなら結晶として出る。docs/rules.md 12章）
+    Crystal(CardIdx),
+    Hand(Box<HandCard>),
+    Board(Box<OnBoard>),
+}
+
+impl CopyOf {
+    fn card(&self) -> CardIdx {
+        match self {
+            CopyOf::Card(c) | CopyOf::Crystal(c) => *c,
+            CopyOf::Hand(h) => h.card,
+            CopyOf::Board(b) => b.card,
+        }
+    }
+}
+
+/// カード id（card）の今の状態の写し。場・手札・デッキ（手札から戻った・デッキで変わったカード）・今の解決で消滅したカードから探す
+fn copy_state(s: &GameState, id: Iid, card: CardIdx) -> CopyOf {
+    if let Some(b) = s.board_card(id) {
+        return CopyOf::Board(Box::new(b.clone()));
+    }
+    if let Some(h) = s.hand_card(id) {
+        return CopyOf::Hand(Box::new(h.clone()));
+    }
+    for pl in &s.players {
+        if let Some(h) = pl.deck_kept.iter().find(|h| h.iid == id) {
+            return CopyOf::Hand(Box::new(h.clone()));
+        }
+        if let Some(b) = pl.ext.banished.iter().find(|b| b.iid == id) {
+            return CopyOf::Board(Box::new(b.clone()));
+        }
+    }
+    CopyOf::Card(card)
+}
+
+/// コピーを場に出すカードにする（このターンに攻撃・アクトしたか、「自分のターンごとに1回」を使ったかは引き継がない）
+fn board_copy(s: &mut GameState, from: CopyOf) -> OnBoard {
+    match from {
+        CopyOf::Card(c) => s.new_board_card(c, None),
+        CopyOf::Crystal(c) => s.new_crystal(c, None),
+        CopyOf::Hand(h) => {
+            let mut h = *h;
+            h.iid = s.new_iid();
+            s.new_board_card(h.card, Some(&h))
+        }
+        CopyOf::Board(b) => {
+            let mut b = *b;
+            b.iid = s.new_iid();
+            b.order = s.next_order;
+            s.next_order += 1;
+            b.entered_turn = if b.is_follower { s.turn } else { 0 };
+            b.attacks_this_turn = 0;
+            b.acted_this_turn = false;
+            b.used_once = Vec::new();
+            b
+        }
+    }
+}
+
+/// コピーを手札のカードにする（公開・条件付きドローの印は引き継がない）。iid が None なら新しい iid を付ける
+fn hand_copy(s: &mut GameState, from: CopyOf, iid: Option<Iid>) -> HandCard {
+    match from {
+        CopyOf::Hand(h) => {
+            let mut h = *h;
+            h.iid = iid.unwrap_or_else(|| s.new_iid());
+            h.fused_this_turn = false;
+            h.revealed = false;
+            h.drawn_by = None;
+            h
+        }
+        other => s.new_hand_card(other.card(), iid),
+    }
+}
+
+/// copy・transform の元のカードを count 枚（kinds なら違う種類）選ぶ。exact なら元のカードの状態も写す
 fn pick_cards(
     s: &mut GameState,
     ctx: &Ctx,
     from: &CardSource,
     count: i32,
     kinds: bool,
-) -> Vec<CardIdx> {
+    exact: bool,
+) -> Vec<CopyOf> {
+    // 破壊されたアミュレットの中のフォロワーのカードは、結晶
+    let amulets = matches!(from, CardSource::Destroyed { filter: Some(f), .. } if f.ctype == Some(CardType::Amulet));
+    let picked = pick_card_ids(s, ctx, from, count, kinds);
+    picked
+        .into_iter()
+        .map(|(id, c)| {
+            if exact {
+                copy_state(s, id, c)
+            } else if amulets && card(c).ctype == CardType::Follower {
+                CopyOf::Crystal(c)
+            } else {
+                CopyOf::Card(c)
+            }
+        })
+        .collect()
+}
+
+/// pick_cards で選んだカード（iid, カード）。場・手札・デッキに実体が無いもの（破壊されたカード等）の iid は 0
+fn pick_card_ids(
+    s: &mut GameState,
+    ctx: &Ctx,
+    from: &CardSource,
+    count: i32,
+    kinds: bool,
+) -> Vec<(Iid, CardIdx)> {
     let p = ctx.controller;
     let count = count.max(0) as usize;
     let live = |s: &GameState, id: Iid| {
@@ -1532,7 +1758,7 @@ fn pick_cards(
             .map(|b| b.card)
             .or_else(|| s.hand_card(id).map(|h| h.card))
     };
-    let mut pool: Vec<CardIdx> = match from {
+    let mut pool: Vec<(Iid, CardIdx)> = match from {
         CardSource::Zone {
             zone,
             side,
@@ -1546,7 +1772,7 @@ fn pick_cards(
                     Zone::Hand => {
                         for h in s.players[q].hand.iter() {
                             if card_matches(s, ctx, h.iid, filter.as_ref()) {
-                                v.push(h.card);
+                                v.push((h.iid, h.card));
                             }
                         }
                     }
@@ -1556,14 +1782,14 @@ fn pick_cards(
                                 .as_ref()
                                 .is_none_or(|f| deck_card_matches(s, ctx, q, r, f))
                             {
-                                v.push(r.card);
+                                v.push((r.iid, r.card));
                             }
                         }
                     }
                     Zone::Board => {
                         for b in s.players[q].board.iter() {
                             if card_matches(s, ctx, b.iid, filter.as_ref()) {
-                                v.push(b.card);
+                                v.push((b.iid, b.card));
                             }
                         }
                     }
@@ -1588,17 +1814,19 @@ fn pick_cards(
             } else {
                 &s.players[p].graveyard_followers
             };
+            let crystal = |c: CardIdx| amulets && card(c).ctype == CardType::Follower;
             let mut v: Vec<CardIdx> = list
                 .iter()
                 .copied()
-                .filter(|&c| card_idx_matches(s, ctx, c, filter.as_ref()))
+                .filter(|&c| idx_matches(s, ctx, c, crystal(c), filter.as_ref()))
                 .collect();
             if *highest_cost {
-                if let Some(m) = v.iter().map(|&c| card(c).cost).max() {
-                    v.retain(|&c| card(c).cost == m);
+                let cost = |c: CardIdx| original_cost(c, crystal(c));
+                if let Some(m) = v.iter().map(|&c| cost(c)).max() {
+                    v.retain(|&c| cost(c) == m);
                 }
             }
-            v
+            v.into_iter().map(|c| (0, c)).collect()
         }
         CardSource::Slot { slot } => {
             let mut v = Vec::new();
@@ -1607,7 +1835,7 @@ fn pick_cards(
                     .or_else(|| ctx.ext.slot_cards.iter().find(|x| x.0 == id).map(|x| x.1));
                 if let Some(c) = c {
                     for _ in 0..count {
-                        v.push(c);
+                        v.push((id, c));
                     }
                 }
             }
@@ -1615,11 +1843,13 @@ fn pick_cards(
         }
         CardSource::This => {
             let c = live(s, ctx.source).or(ctx.ext.source_card);
-            return c.map(|c| vec![c; count]).unwrap_or_default();
+            return c.map(|c| vec![(ctx.source, c); count]).unwrap_or_default();
         }
         CardSource::Event => {
             let c = ctx.event.and_then(|e| live(s, e)).or(ctx.ext.event_card);
-            return c.map(|c| vec![c; count]).unwrap_or_default();
+            return c
+                .map(|c| vec![(ctx.event.unwrap_or(0), c); count])
+                .unwrap_or_default();
         }
         CardSource::Cards { ids } => {
             let mut v = Vec::new();
@@ -1632,21 +1862,23 @@ fn pick_cards(
                 } else {
                     s.rng_int(ids.len())
                 };
-                v.push(ids[k]);
+                v.push((0, ids[k]));
             }
             return v;
         }
     };
-    if kinds {
-        let mut ks: Vec<CardIdx> = Vec::new();
-        for c in pool {
-            if !ks.contains(&c) {
-                ks.push(c);
-            }
-        }
-        pool = ks;
-    }
     s.shuffle(&mut pool);
+    if kinds {
+        // 並べた後に種類をまとめるので、枚数が多いカードほど選ばれやすい（docs/rules.md 8章）
+        let mut seen: Vec<CardIdx> = Vec::new();
+        pool.retain(|x| {
+            let new = !seen.contains(&x.1);
+            if new {
+                seen.push(x.1);
+            }
+            new
+        });
+    }
     pool.truncate(count);
     pool
 }
@@ -1673,10 +1905,10 @@ fn record_slot_cards(s: &GameState, ctx: &mut Ctx, ids: &[Iid]) {
 
 // ---- 誘発のきっかけ ----
 
-/// 「自分のターン開始時」の能力を誘発させる（crests: クレスト、rest: 場・信仰・手札・デッキ。docs/rules.md 11章の処理順）
-pub fn fire_turn_start_parts(s: &mut GameState, crests: bool, rest: bool) {
+/// 「自分のターン開始時」の能力を誘発させる（デッキの直接召喚が最後。docs/rules.md 11章の処理順）
+pub fn fire_turn_start(s: &mut GameState) {
     let p = s.active;
-    fire_side_parts(s, p, crests, rest, |_, t, _| {
+    fire_side(s, p, |_, t, _| {
         if matches!(t, Trigger::TurnStart) {
             Some(None)
         } else {
@@ -1686,26 +1918,19 @@ pub fn fire_turn_start_parts(s: &mut GameState, crests: bool, rest: bool) {
 }
 
 pub fn fire_turn_end(s: &mut GameState) {
-    let [me, opp] = s.turn_order();
-    fire_side(s, me, |_, t, _| {
-        if matches!(t, Trigger::TurnEnd { whose: Whose::Me }) {
-            Some(None)
-        } else {
-            None
+    // デッキの直接召喚は、両者のクレスト・場の能力の後（docs/rules.md 11章）
+    let sides = s.turn_order().into_iter().zip([Whose::Me, Whose::Opponent]);
+    let on = |w: Whose| {
+        move |_: &GameState, t: &Trigger, _: Iid| -> Matched {
+            matches!(t, Trigger::TurnEnd { whose } if *whose == w).then_some(None)
         }
-    });
-    fire_side(s, opp, |_, t, _| {
-        if matches!(
-            t,
-            Trigger::TurnEnd {
-                whose: Whose::Opponent
-            }
-        ) {
-            Some(None)
-        } else {
-            None
-        }
-    });
+    };
+    for (p, w) in sides.clone() {
+        fire_side_but_deck(s, p, on(w));
+    }
+    for (p, w) in sides {
+        fire_deck(s, p, on(w));
+    }
 }
 
 /// 自分がアミュレット（iid）を【アクト】したときの誘発（filter はアクトしたアミュレットで判定する。event は無し）
@@ -1816,7 +2041,10 @@ pub fn answer_choose(s: &mut GameState, targets: Vec<Iid>) {
     record_slot_cards(s, &mut ctx, &targets);
     let frame = s.stack.last_mut().expect("選択待ちではありません");
     frame.ctx = ctx;
-    frame.ctx.set_slot(slot, targets);
+    // 先に選ばなければならないカード（ロイド）は、選択待ちにする前にスロットへ入れてある
+    let mut all = frame.ctx.slot(slot).to_vec();
+    all.extend(targets);
+    frame.ctx.set_slot(slot, all);
     frame.pc += 1;
 }
 
@@ -1934,18 +2162,34 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
     }
     match eff {
         Effect::Choose { slot, from, count } => {
-            let candidates = choose_candidates(s, &frame.ctx, from);
-            if candidates.len() <= *count as usize {
-                record_slot_cards(s, &mut frame.ctx, &candidates);
-                frame.ctx.set_slot(*slot, candidates);
+            let mut candidates = choose_candidates(s, &frame.ctx, from);
+            let mut count = *count as usize;
+            // 「相手は能力でこれしか選べない」カード（ロイド）を先に選び、残りをほかの候補から選ぶ
+            let must = must_choose(s, p, &candidates);
+            let mut chosen = Vec::new();
+            if must.len() >= count && !must.is_empty() {
+                candidates = must;
+            } else if !must.is_empty() {
+                candidates.retain(|id| !must.contains(id));
+                count -= must.len();
+                chosen = must;
+            }
+            if candidates.len() <= count {
+                chosen.extend(candidates);
+                record_slot_cards(s, &mut frame.ctx, &chosen);
+                frame.ctx.set_slot(*slot, chosen);
                 frame.pc += 1;
                 return true;
+            }
+            if !chosen.is_empty() || !frame.ctx.slot(*slot).is_empty() {
+                record_slot_cards(s, &mut frame.ctx, &chosen);
+                frame.ctx.set_slot(*slot, chosen);
             }
             s.pending = Some(Pending::Choose {
                 player: p,
                 slot: *slot,
                 candidates,
-                count: *count as usize,
+                count,
             });
             return false;
         }
@@ -1970,8 +2214,12 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
         }
         Effect::Damage { target, amount } => {
             let amount = val!(amount);
-            for id in targets!(target) {
+            let ids = targets!(target);
+            for &id in &ids {
                 damage_entity(s, id, amount);
+            }
+            if !ids.is_empty() {
+                source_loses_ambush(s, &frame.ctx);
             }
         }
         Effect::Distribute { target, amount } => {
@@ -2000,6 +2248,9 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
             if let Some(l) = leader.filter(|_| rest > 0) {
                 damage_entity(s, l, rest);
             }
+            if !ids.is_empty() {
+                source_loses_ambush(s, &frame.ctx);
+            }
         }
         Effect::Destroy { target, count_var } => {
             let mut count = 0;
@@ -2009,8 +2260,7 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
                     count += 1;
                     continue;
                 }
-                let Some(c) = s.board_card(id) else { continue };
-                if c.is_follower && immune_to_effect_destroy(s, id) {
+                if s.board_card(id).is_none() || immune_to_effect_destroy(s, id) {
                     continue;
                 }
                 leave_board(s, id, LeaveReason::Destroy);
@@ -2189,7 +2439,8 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
                     .map(|h| h.card)
                     .or_else(|| s.board_card(id).map(|b| b.card));
                 let Some(cid) = src else { continue };
-                let c = s.new_board_card(cid, None);
+                let from = copy_state(s, id, cid);
+                let c = board_copy(s, from);
                 let iid = c.iid;
                 if enter_board(s, p, c) {
                     ids.push(iid);
@@ -2207,15 +2458,11 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
                 .filter(|x| x.1 <= *cost)
                 .collect();
             if let Some(max) = costs.iter().map(|x| x.1).max() {
-                let mut best: Vec<CardIdx> = Vec::new();
-                for &(id, c) in &costs {
-                    if c == max && !best.contains(&id) {
-                        best.push(id);
-                    }
-                }
+                // 破壊された枚数が多いカードほど出やすい。出たフォロワーは「死者」タイプを持つ（docs/rules.md 8章）
+                let best: Vec<CardIdx> = costs.iter().filter(|x| x.1 == max).map(|x| x.0).collect();
                 let k = s.rng_int(best.len());
-                let chosen = best[k];
-                let c = s.new_board_card(chosen, None);
+                let mut c = s.new_board_card(best[k], None);
+                c.ext.undead = true;
                 let iid = c.iid;
                 if enter_board(s, p, c) {
                     if let Some(sl) = slot {
@@ -2227,13 +2474,20 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
             }
         }
         Effect::SummonFromDeck { filter, kinds } => {
+            let mut pool: Vec<CardIdx> = s.players[p]
+                .deck
+                .iter()
+                .filter(|r| deck_card_matches(s, &frame.ctx, p, r, filter))
+                .map(|r| r.card)
+                .collect();
+            s.shuffle(&mut pool);
+            // 並べた後に種類をまとめるので、枚数が多いカードほど選ばれやすい（docs/rules.md 8章）
             let mut ks: Vec<CardIdx> = Vec::new();
-            for r in &s.players[p].deck {
-                if !ks.contains(&r.card) && deck_card_matches(s, &frame.ctx, p, r, filter) {
-                    ks.push(r.card);
+            for c in pool {
+                if !ks.contains(&c) {
+                    ks.push(c);
                 }
             }
-            s.shuffle(&mut ks);
             for &cid in ks.iter().take((*kinds).max(0) as usize) {
                 if !s.can_add_to_board(p) {
                     break;
@@ -2254,15 +2508,16 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
         }
         Effect::SummonDestroyedAmulet => {
             let da = &s.players[p].destroyed_amulets;
-            if let Some(max) = da.iter().map(|&id| card(id).cost).max() {
-                let mut best: Vec<CardIdx> = Vec::new();
-                for &id in da {
-                    if card(id).cost == max && !best.contains(&id) {
-                        best.push(id);
-                    }
-                }
+            let crystal = |c: CardIdx| card(c).ctype == CardType::Follower;
+            let cost = |c: CardIdx| original_cost(c, crystal(c));
+            if let Some(max) = da.iter().map(|&id| cost(id)).max() {
+                let best: Vec<CardIdx> = da.iter().copied().filter(|&id| cost(id) == max).collect();
                 let k = s.rng_int(best.len());
-                let c = s.new_board_card(best[k], None);
+                let c = if crystal(best[k]) {
+                    s.new_crystal(best[k], None)
+                } else {
+                    s.new_board_card(best[k], None)
+                };
                 enter_board(s, p, c);
             }
         }
@@ -2323,21 +2578,22 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
             from,
         } => {
             for id in targets!(target) {
-                let cid = match (card_id, from) {
-                    (Some(c), _) => Some(*c),
+                // 「〜のコピーに変身」は元のカードの状態も引き継ぐ（docs/rules.md 11章「コピー」）
+                let into = match (card_id, from) {
+                    (Some(c), _) => Some(CopyOf::Card(*c)),
                     (None, Some(src)) => {
                         let ctx = frame.ctx.clone();
-                        pick_cards(s, &ctx, src, 1, false).first().copied()
+                        pick_cards(s, &ctx, src, 1, false, true).pop()
                     }
                     (None, None) => None,
                 };
-                let Some(cid) = cid else { continue };
+                let Some(into) = into else { continue };
                 if let Some((q, i)) = find_deck(s, id) {
-                    s.players[q].deck.make_mut()[i].card = cid;
+                    s.players[q].deck.make_mut()[i].card = into.card();
                     s.take_kept(q, id);
                     continue;
                 }
-                transform(s, id, cid);
+                transform(s, id, into);
             }
         }
         Effect::Buff {
@@ -2367,23 +2623,8 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
                     }
                     f.defense += d;
                     f.max_defense += d;
-                    // 「これの攻撃力か体力が場で+されたとき」（docs/rules.md 12章）
                     if a > 0 || d > 0 {
-                        let buffed = board_abilities_on(f, On::Buffed);
-                        let once_ok = !buffed.is_empty();
-                        if once_ok {
-                            let turn_id = s.players[q].turn_count;
-                            for (k, ab) in buffed.into_iter().enumerate() {
-                                if ab.once_per_own_turn {
-                                    let key = 200u8.wrapping_add(k as u8);
-                                    let used = &mut s.players[q].board.make_mut()[i].used_once;
-                                    if !use_once(used, key, turn_id) {
-                                        continue;
-                                    }
-                                }
-                                queue(s, ab, Ctx::new(q, id));
-                            }
-                        }
+                        fire_buffed(s, id);
                     }
                     continue;
                 }
@@ -2616,19 +2857,22 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
                 data().crest_abilities[*crest_id as usize].is_some(),
                 "クレストの能力が未定義"
             );
-            let iid = s.new_iid();
-            let order = s.next_order;
-            s.next_order += 1;
-            let countdown = data().crests[*crest_id as usize].countdown;
-            s.players[holder].crests.make_mut().push(CrestInstance {
-                iid,
-                crest: *crest_id,
-                countdown,
-                order,
-                used_once: Vec::new(),
-                cycle: 0,
-                used_options: 0,
-            });
+            // 上限か、同名を持っているなら何も起きない（docs/rules.md 9章）
+            if s.can_add_crest(holder, *crest_id) {
+                let iid = s.new_iid();
+                let order = s.next_order;
+                s.next_order += 1;
+                let countdown = data().crests[*crest_id as usize].countdown;
+                s.players[holder].crests.make_mut().push(CrestInstance {
+                    iid,
+                    crest: *crest_id,
+                    countdown,
+                    order,
+                    used_once: Vec::new(),
+                    cycle: 0,
+                    used_options: 0,
+                });
+            }
         }
         Effect::ApocalypseDeck => {
             let mut deck = Vec::new();
@@ -2805,30 +3049,28 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
             kinds,
             slot,
             hidden,
+            exact,
         } => {
             let n = val!(count);
             let ctx = frame.ctx.clone();
-            let cards = pick_cards(s, &ctx, from, n, *kinds);
+            let cards = pick_cards(s, &ctx, from, n, *kinds, *exact);
             let q = match side {
                 Some(Side::Opponent) => opponent(p),
                 _ => p,
             };
             let mut ids = Vec::new();
-            for cid in cards {
+            for from in cards {
                 match dest {
                     Dest::Hand => {
-                        let h = if *hidden {
-                            s.new_hand_card(cid, None)
-                        } else {
-                            revealed_hand_card(s, cid, None)
-                        };
+                        let mut h = hand_copy(s, from, None);
+                        h.revealed = !*hidden;
                         let iid = h.iid;
                         if s.add_hand_card(q, h) {
                             ids.push(iid);
                         }
                     }
                     Dest::Board => {
-                        let c = s.new_board_card(cid, None);
+                        let c = board_copy(s, from);
                         let iid = c.iid;
                         if enter_board(s, q, c) {
                             ids.push(iid);
@@ -2836,10 +3078,10 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
                     }
                     Dest::Deck => {
                         let iid = s.new_iid();
-                        s.players[q]
-                            .deck
-                            .make_mut()
-                            .push(CardRef { iid, card: cid });
+                        s.players[q].deck.make_mut().push(CardRef {
+                            iid,
+                            card: from.card(),
+                        });
                         ids.push(iid);
                     }
                 }
@@ -2972,7 +3214,7 @@ fn exec(s: &mut GameState, frame: &mut Frame, eff: &'static Effect) -> bool {
         }
         Effect::PayPp { amount, then } => {
             if s.players[p].pp >= *amount {
-                s.players[p].pp -= amount;
+                s.spend_pp(p, *amount);
                 splice(frame, then, 1);
                 return true;
             }
@@ -3150,39 +3392,50 @@ fn deck_card_matches(
         .iter()
         .find(|h| h.iid == r.iid)
         .map(|h| h.keywords);
-    extra_matches(s, ctx, r.iid, cid, cost, None, kept_kw, f)
+    extra_matches(s, ctx, r.iid, cid, cost, false, None, kept_kw, f)
 }
 
-fn transform(s: &mut GameState, id: Iid, cid: CardIdx) {
+fn transform(s: &mut GameState, id: Iid, into: CopyOf) {
     if let Some((q, i)) = s.find_board(id) {
-        let mut fresh = s.new_board_card(cid, None);
+        let mut fresh = board_copy(s, into);
         let old = &s.players[q].board[i];
         fresh.iid = old.iid;
         fresh.order = old.order;
-        // 変身したフォロワーは場に出たばかりのフォロワーとして扱う（entered_turn は new_board_card の今のターンのまま。docs/rules.md 11章）
+        // 変身したフォロワーは場に出たばかりのフォロワーとして扱う（entered_turn は今のターンのまま。docs/rules.md 11章）
         s.players[q].board.make_mut()[i] = fresh;
         return;
     }
     if let Some((q, i)) = s.find_hand(id) {
-        let h = revealed_hand_card(s, cid, Some(id));
+        let mut h = hand_copy(s, into, Some(id));
+        h.revealed = true;
         s.players[q].hand.make_mut()[i] = h;
     }
 }
 
-/// 解決スタックと誘発待ちを、選択待ちか空になるまで実行する
+/// 誘発待ちの先頭の能力を取り出して解決を始める。待ちが空なら false
+fn start_queued(s: &mut GameState) -> bool {
+    let Some(q) = s.queue.pop_front() else {
+        return false;
+    };
+    if source_remains(s, &q) {
+        push_frame(s, Effects::Dsl(&q.ability.effects), q.ctx);
+    }
+    true
+}
+
+/// 解決スタックと誘発待ちを、選択待ちか空になるまで実行する。
+/// 行動で積んだ能力をすべて解決してから、誘発待ち（FIFO）を1つずつ解決する（docs/rules.md 11章）。
+/// エンジン内部の処理（戦闘・ターンの切り替え等）は、誘発待ちが空になってから行う。ただしぶっとばしは誘発した能力より先
 pub fn run(s: &mut GameState) {
     while s.phase != Phase::Ended && s.pending.is_none() {
         let Some(top) = s.stack.last_mut() else {
-            let Some(q) = s.queue.pop_front() else { break };
-            push_frame(s, Effects::Dsl(&q.ability.effects), q.ctx);
+            if !start_queued(s) {
+                break;
+            }
             continue;
         };
         if top.pc >= top.effects.len() {
             s.stack.pop();
-            // 能力の解決が1つ終わったら、誘発待ち（FIFO）から1つ取り出して解決する
-            if let Some(q) = s.queue.pop_front() {
-                push_frame(s, Effects::Dsl(&q.ability.effects), q.ctx);
-            }
             continue;
         }
         match top.effects.get(top.pc) {
@@ -3195,6 +3448,12 @@ pub fn run(s: &mut GameState) {
                 }
             }
             internal => {
+                let before_triggered =
+                    matches!(internal, FEff::AttackAbilitiesEnd | FEff::CombatEnd);
+                if !before_triggered && !s.queue.is_empty() {
+                    start_queued(s);
+                    continue;
+                }
                 top.pc += 1;
                 let controller = top.ctx.controller;
                 handle_internal(s, controller, internal);
@@ -3207,6 +3466,11 @@ pub fn run(s: &mut GameState) {
         s.stack.clear();
         s.queue.clear();
         s.pending = None;
+    }
+    if s.stack.is_empty() && s.queue.is_empty() {
+        for pl in &mut s.players {
+            pl.ext.banished.clear();
+        }
     }
     keep_spare(s);
 }

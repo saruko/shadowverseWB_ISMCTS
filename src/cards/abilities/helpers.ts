@@ -221,8 +221,15 @@ export const copy = (
   from: CardSource,
   count: Value,
   dest: "hand" | "board" | "deck",
-  opts: { side?: Side; kinds?: boolean; slot?: string; hidden?: boolean } = {},
+  opts: { side?: Side; kinds?: boolean; slot?: string; hidden?: boolean; exact?: boolean } = {},
 ): Effect => ({ op: "copy", from, count, dest, ...opts });
+/** 「〜のコピーを加える・場に出す」（元のカードの状態を引き継ぐ。「同名のカード」は copy） */
+export const exactCopy = (
+  from: CardSource,
+  count: Value,
+  dest: "hand" | "board",
+  opts: { slot?: string; hidden?: boolean } = {},
+): Effect => copy(from, count, dest, { ...opts, exact: true });
 /** 『名前』N枚を自分のデッキに加える */
 export const addToDeck = (name: string, count: Value = 1): Effect => copy(fromCards(name), count, "deck");
 /** 『名前』N枚を相手の場に出す */

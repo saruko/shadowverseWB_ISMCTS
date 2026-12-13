@@ -412,11 +412,12 @@ describe("ドラゴン（ローテーション）", () => {
     s.players[me].pp = 10;
     s = play(s, toHand(s, me, "ディザスターブレス"));
     expect(follower(s, ids[0]!)).toBeUndefined();
+    // 2枚が破壊されても、同名のクレストは重ねて持てない（docs/rules.md 9章）
     const before = crests(s, me).filter((c) => c.crestId === crestIdOf("反照の赤紅・ドラーク＆アルザード")).length;
-    expect(before).toBe(2);
+    expect(before).toBe(1);
     s = passTurns(s, 2);
     expect(crests(s, me).length).toBe(0);
-    expect(handOf(s, me, "反照の赤紅・ドラーク＆アルザード").map(costOf)).toEqual([2, 2]);
+    expect(handOf(s, me, "反照の赤紅・ドラーク＆アルザード").map(costOf)).toEqual([2]);
   });
 
   // ---- クレスト ----

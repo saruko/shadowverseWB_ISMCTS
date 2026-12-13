@@ -198,7 +198,7 @@ export type Effect =
   | { op: "drawAll"; filter: CardFilter; slot?: string }
   | { op: "addToHand"; cardId: string; count: Value; slot?: string }
   | { op: "summon"; cardId: string; count: Value; slot?: string; side?: Side }
-  /** スロットのカードと同名のカードを場に出す（コピー） */
+  /** スロットのカードのコピーを場に出す（受けたダメージ・強化・付与・進化等を引き継ぐ） */
   | { op: "summonCopy"; from: string; slot?: string }
   | { op: "reanimate"; cost: number; slot?: string }
   /** デッキの条件に合うカードからランダムに N 種類を場に出す */
@@ -250,7 +250,7 @@ export type Effect =
   | { op: "cycleEffects"; options: Effect[][] }
   /** これ自身の【ファンファーレ】をもう一度働かせる */
   | { op: "triggerOwn"; on: "fanfare" }
-  /** カードを作って手札・場・山札に加える */
+  /** カードを作って手札・場・山札に加える（exact なら「コピー」、省略は「同名のカード」） */
   | {
       op: "copy";
       from: CardSource;
@@ -262,6 +262,8 @@ export type Effect =
       slot?: string;
       /** 手札に非公開で加える */
       hidden?: boolean;
+      /** 元のカードの状態（ダメージ・能力値の変化・付与・進化・コスト等）を引き継ぐ */
+      exact?: boolean;
     }
   | { op: "setCost"; target: Target; value: number; duration?: Duration }
   /** 能力すべてを失う */

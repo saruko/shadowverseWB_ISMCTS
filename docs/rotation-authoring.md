@@ -62,7 +62,8 @@
 | 『X』を手札に加える。それの… | `addToHandAs("X", "h")` → `costChange(slot("h"), -1)` |
 | 『X』N枚をデッキに加える | `addToDeck("X", n)` |
 | 相手の場に出す | `summonOpp("X")` |
-| …のコピー（同名のカード）を手札・場に | `copy(fromZone("hand", "opponent", "random"), 1, "hand", { hidden: true })`、`copy(destroyedCards({ type: "follower" }), 1, "hand", { hidden: true })`、`copy(fromSlot(), 1, "board")`、`copy(FROM_THIS, 1, "board")` |
+| …のコピーを手札・場に（強化・ダメージ・進化・コスト等を引き継ぐ） | `exactCopy(fromZone("hand", "opponent", "random"), 1, "hand", { hidden: true })`、`exactCopy(FROM_THIS, 1, "board")` |
+| …と同名のカードを手札・場に（引き継がない） | `copy(destroyedCards({ type: "follower" }), 1, "hand", { hidden: true })`、`copy(fromSlot(), 1, "board")`、`copy(FROM_THIS, 1, "board")` |
 | 非公開で手札に加える | `copy(..., "hand", { hidden: true })` |
 | 〜に変身する（ランダムなコピー） | `transform(target, "X")` / `transformFrom(target, fromZone("deck", "self", "random", { type: "follower" }))` |
 | コストをNにする / ターン終了まで-1 | `setCost(target, n)`・`setCost(target, n, "endOfTurn")` / `costChangeTemp(target, -1)` |

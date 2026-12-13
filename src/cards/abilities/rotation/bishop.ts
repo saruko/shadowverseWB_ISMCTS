@@ -23,6 +23,7 @@ import {
   buff,
   choose,
   copy,
+  exactCopy,
   costChange,
   count,
   countAtLeast,
@@ -432,9 +433,9 @@ export const BISHOP_ROT: Record<string, CardAbilities> = {
   },
   [id("亜教の偶像")]: {
     cannotAttack: true,
-    // コピーは元のカード（場での強化・進化は写さない）。これ自身の【進化時】で消滅させたものにも働く
+    // コピーは消滅する直前の状態（場での強化・進化等）を引き継ぐ。これ自身の【進化時】で消滅させたものにも働く
     abilities: [
-      onBanishedSide("opponent", { type: "follower" }, when(OWN_TURN, [copy(FROM_EVENT, 1, "board")])),
+      onBanishedSide("opponent", { type: "follower" }, when(OWN_TURN, [exactCopy(FROM_EVENT, 1, "board")])),
       onEvolve(...CHOOSE_BANISH),
     ],
   },

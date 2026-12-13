@@ -1015,7 +1015,7 @@ pub enum Effect {
     TriggerOwn {
         on: OwnTrigger,
     },
-    /// カードを作って手札・場・山札に加える
+    /// カードを作って手札・場・山札に加える（exact なら「コピー」、省略は「同名のカード」。docs/rules.md 11章）
     Copy {
         from: CardSource,
         count: Value,
@@ -1030,6 +1030,9 @@ pub enum Effect {
         /// 手札に非公開で加える
         #[serde(default)]
         hidden: bool,
+        /// 元のカードの状態（ダメージ・能力値の変化・付与・進化・コスト等）を引き継ぐ
+        #[serde(default)]
+        exact: bool,
     },
     /// コストを value にする
     SetCost {
@@ -1498,6 +1501,8 @@ pub struct Data {
     pub card_by_id: HashMap<String, CardIdx>,
     /// 大地の魔片（【土の印】のトークン）
     pub earth_sigil_token: CardIdx,
+    /// 「死者」タイプ（【リアニメイト】で場に出たフォロワーに付く）
+    pub undead_tribe: TribeId,
     pub var_fused_cost: VarId,
     pub var_fused_kinds: VarId,
     /// プレイしたフォロワーのファンファーレが連携を判定する、プレイする前の連携の数＋1（0 は未設定。docs/rules.md 12章「連携と自分のファンファーレ」）
@@ -1639,6 +1644,10 @@ pub fn load(json: &str) -> Data {
         (i.tribes.clone(), i.slots.clone(), i.vars.clone())
     });
     let earth_sigil_token = card_by_id["90031210"];
+    let undead_tribe = tribe_names
+        .iter()
+        .position(|t| t == "死者")
+        .expect("死者タイプ") as TribeId;
     let zone_hand = abilities
         .iter()
         .map(|a| a.abilities.iter().any(|x| x.zone == Some(Zone::Hand)))
@@ -1671,6 +1680,7 @@ pub fn load(json: &str) -> Data {
         var_names,
         card_by_id,
         earth_sigil_token,
+        undead_tribe,
         var_fused_cost,
         var_fused_kinds,
         var_link_before_play,

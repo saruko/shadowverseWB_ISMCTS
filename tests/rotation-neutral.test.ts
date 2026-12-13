@@ -1,6 +1,7 @@
 // ローテーションのニュートラルのカード（トークン・クレスト含む）のカード単位の最小シナリオテスト
 
 import { describe, expect, it } from "vitest";
+import { ALL_CRESTS } from "../src/cards";
 import { applyAction, newHandCard, type FollowerOnBoard, type GameState, type PlayerIndex } from "../src/engine";
 import { board, can, follower, handNames, names, passTurns, play, rid, setup, toBoard, toHand } from "./rotationHelpers";
 
@@ -97,6 +98,18 @@ describe("第4弾", () => {
     expect(t.players[me].crests).toHaveLength(1);
   });
 
+  it("天司長の後継・サンダルフォン: 直接召喚は、カウントダウンで失ったクレストの【ラストワード】より先（場の5枠目を先に使う）", () => {
+    const { s, me } = setup();
+    for (let i = 0; i < 4; i++) toBoard(s, me, FILLER_NAME);
+    const raphis = ALL_CRESTS.find((c) => c.name.includes("大いなる熾天使・ラピス"))!;
+    s.players[me].crests.push({ iid: 90000, crestId: raphis.id, countdown: 1, order: -1, usedOncePerTurn: {} });
+    toDeck(s, me, "天司長の後継・サンダルフォン");
+    ext(s, me).evolvedCount = 6;
+    const t = passTurns(s, 1);
+    expect(handNames(t, me)).toContain("天司長の後継・サンダルフォン");
+    expect(names(t, me)).toEqual(Array(4).fill(FILLER_NAME)); // ラピスは場が満杯で出ない
+  });
+
   it("天司長の後継・サンダルフォン: 進化5回なら直接召喚されない", () => {
     const { s, me } = setup();
     toDeck(s, me, "天司長の後継・サンダルフォン");
@@ -150,8 +163,10 @@ describe("第5弾", () => {
     s.players[me].ep = 2;
     const g = toBoard(s, me, "スターライトゴッデス");
     const h = ["愛すべき相棒・ビィ", "達筆の怪異", "混濁せし民", "退廃の涙", "輪廻転衝"].map((n) => toHand(s, me, n));
+    s.players[me].hand[1]!.costMod = -1; // コピーは手札でのコスト変化も引き継ぐ
     const t = evolve(s, g.iid, [h[0] as number, h[2] as number, h[4] as number]);
     expect(handNames(t, me)).toEqual(["達筆の怪異", "退廃の涙", "達筆の怪異", "退廃の涙"]);
+    expect(t.players[me].hand.map((c) => c.costMod)).toEqual([-1, 0, -1, 0]);
     expect(t.players[me].graveyard).toBe(s.players[me].graveyard + 3);
   });
 
@@ -192,6 +207,15 @@ describe("第5弾", () => {
     toBoard(t, opp, "混濁せし民");
     t = play(t, toHand(t, me, "愛すべき相棒・ビィ"));
     expect(cd()).toBe(3);
+  });
+
+  it("アクセラレートでプレイしたカードの元のコストは、アクセラレートのコスト（最古の獄卒: 本体6、アクセラレート1）", () => {
+    const { s, me } = setup();
+    const w = toBoard(s, me, "大遊戯世界"); // 元のコスト1
+    s.players[me].pp = 1;
+    const t = play(s, toHand(s, me, "最古の獄卒"));
+    expect(ext(t, me).playedCosts).toBe(1 << 1);
+    expect(board(t, me).find((c) => c.iid === w.iid)).toMatchObject({ countdown: 4 });
   });
 
   it("大遊戯世界: 【ラストワード】で2枚引く", () => {

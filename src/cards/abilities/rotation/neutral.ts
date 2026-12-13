@@ -20,6 +20,7 @@ import {
   buff,
   choose,
   copy,
+  exactCopy,
   costChange,
   count,
   countAtLeast,
@@ -145,7 +146,7 @@ export const NEUTRAL_ROT: Record<string, CardAbilities> = {
       onEvolve(
         choose(handCards(), 3),
         discard(slot()),
-        copy(fromZone("hand", "self", "left"), 3, "hand", { hidden: true }),
+        exactCopy(fromZone("hand", "self", "left"), 3, "hand", { hidden: true }),
       ),
     ],
   },
@@ -233,7 +234,7 @@ export const NEUTRAL_ROT: Record<string, CardAbilities> = {
   [id("救世の勇姿")]: {
     abilities: [
       spell(
-        copy(fromZone("hand", "opponent", "random"), 1, "hand", { hidden: true, slot: "c" }),
+        exactCopy(fromZone("hand", "opponent", "random"), 1, "hand", { hidden: true, slot: "c" }),
         costChange(slot("c"), -1),
         draw(1),
       ),

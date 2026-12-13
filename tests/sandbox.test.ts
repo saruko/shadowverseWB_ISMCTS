@@ -145,6 +145,15 @@ describe("サンドボックス", () => {
     expect(sandboxProblems(s)).toEqual([]);
   });
 
+  it("クレストは5つまで足せる", () => {
+    let s = newSandbox(decks, 0, 7);
+    for (const c of ALL_CRESTS.slice(0, 5)) s = addCrest(s, 0, c.id);
+    expect(sandboxProblems(s)).toEqual([]);
+    expect(() => addCrest(s, 0, ALL_CRESTS[5]!.id)).toThrow(SandboxError);
+    expect(() => addCrest(addCrest(newSandbox(decks, 0, 7), 0, ALL_CRESTS[0]!.id), 0, ALL_CRESTS[0]!.id)).toThrow(SandboxError); // 同名
+    expect(addCrest(s, 1, ALL_CRESTS[5]!.id).players[1].crests).toHaveLength(1); // 上限はリーダーごと
+  });
+
   it("書き出したテキストを読み込むと同じ局面になり、読めないものはエラー", () => {
     const s = addToBoard(setTurn(newSandbox(decks, 1, 8), 0, 6, true), 0, VANILLA, false);
     const t = importSandbox(exportSandbox(s));

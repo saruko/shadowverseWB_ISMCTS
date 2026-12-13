@@ -381,7 +381,7 @@ impl<'a> World<'a> {
             .iter()
             .map(|h| HandItem {
                 card: h.card,
-                cost: hand_cost(h),
+                cost: least_play_cost(h.card, hand_cost(h)),
                 atk_mod: h.attack_mod,
                 storm: h.keywords.has(STORM),
                 x: h.x,
@@ -413,7 +413,7 @@ impl<'a> World<'a> {
                 let kept = pl.deck_kept.iter().find(|h| h.iid == r.iid);
                 hand.push(HandItem {
                     card: r.card,
-                    cost: s.deck_cost(p, r),
+                    cost: least_play_cost(r.card, s.deck_cost(p, r)),
                     atk_mod: kept.map_or(0, |h| h.attack_mod),
                     storm: kept.is_some_and(|h| h.keywords.has(STORM)),
                     x: kept.map_or(abilities_of(r.card).initial_x, |h| h.x),
@@ -1141,6 +1141,15 @@ impl<'a> World<'a> {
                         }
                     };
                     if fr.mine {
+                        // コピーは手札での強化・キーワードも引き継ぐので、元の能力値では抑えられない（docs/rules.md 11章「コピー」）
+                        if s.players[p]
+                            .hand
+                            .iter()
+                            .any(|h| h.attack_mod > 0 || !h.keywords.is_empty())
+                        {
+                            acc.unk("SummonCopy");
+                            return;
+                        }
                         let mut seen: Vec<CardIdx> = Vec::new();
                         for &c in self.hand_cards.iter().chain(&self.my_cards) {
                             if crate::state::card(c).ctype != CardType::Spell && !seen.contains(&c)
@@ -1168,8 +1177,17 @@ impl<'a> World<'a> {
                 }
                 Effect::SummonDestroyedAmulet => {
                     if fr.mine {
+                        // 破壊された結晶は結晶として出る（出した後は見積もらない）
+                        let da = &s.players[p].destroyed_amulets;
+                        if da
+                            .iter()
+                            .any(|&a| crate::state::card(a).ctype != CardType::Amulet)
+                        {
+                            acc.unk("SummonDestroyedAmulet");
+                            return;
+                        }
                         let mut seen: Vec<CardIdx> = Vec::new();
-                        let pool = s.players[p].destroyed_amulets.iter().chain(&self.my_cards);
+                        let pool = da.iter().chain(&self.my_cards);
                         for &a in pool {
                             if crate::state::card(a).ctype != CardType::Amulet {
                                 continue;

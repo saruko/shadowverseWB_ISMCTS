@@ -401,22 +401,24 @@ fn board_json(c: &OnBoard) -> Json {
     }
     if !c.ext.is_default() {
         let e = &c.ext;
-        o.push((
-            "ext",
-            obj(vec![
-                ("silenced", Json::Bool(e.silenced)),
-                ("noAttack", Json::Bool(e.no_attack)),
-                ("tempNoAttack", Json::Bool(e.temp_no_attack)),
-                ("timedKeywords", keywords(e.timed_keywords)),
-                ("timedUntil", num(e.timed_until)),
-                ("tempMaxAttacks", num(e.temp_max_attacks)),
-                ("lostLastWords", Json::Bool(e.lost_last_words)),
-                ("crystal", Json::Bool(e.crystal)),
-                ("cycle", num(e.cycle as i32)),
-                ("usedOptions", num(e.used_options as i32)),
-                ("fused", Json::Bool(e.fused)),
-            ]),
-        ));
+        let mut ext = vec![
+            ("silenced", Json::Bool(e.silenced)),
+            ("noAttack", Json::Bool(e.no_attack)),
+            ("tempNoAttack", Json::Bool(e.temp_no_attack)),
+            ("timedKeywords", keywords(e.timed_keywords)),
+            ("timedUntil", num(e.timed_until)),
+            ("tempMaxAttacks", num(e.temp_max_attacks)),
+            ("lostLastWords", Json::Bool(e.lost_last_words)),
+            ("crystal", Json::Bool(e.crystal)),
+            ("cycle", num(e.cycle as i32)),
+            ("usedOptions", num(e.used_options as i32)),
+            ("fused", Json::Bool(e.fused)),
+        ];
+        // 2026-12-13 に足した項目は、あるときだけ書く（今までの局面の形を変えない）
+        if e.undead {
+            ext.push(("undead", Json::Bool(true)));
+        }
+        o.push(("ext", obj(ext)));
     }
     obj(o)
 }
@@ -464,6 +466,16 @@ fn player_ext_json(e: &PlayerExt) -> Json {
     // 2026-12-11 に足した項目（プレイしたカード）も、あるときだけ書く
     if !e.played.is_empty() {
         o.push(("played", cards(&e.played)));
+    }
+    // 2026-12-13 に足した項目も、あるときだけ書く
+    if e.extra_pp_unspent {
+        o.push(("extraPpUnspent", Json::Bool(true)));
+    }
+    if !e.banished.is_empty() {
+        o.push((
+            "banished",
+            Json::Arr(e.banished.iter().map(board_json).collect()),
+        ));
     }
     obj(o)
 }
@@ -598,37 +610,39 @@ fn ctx_json(c: &Ctx) -> Json {
     if c.ext != CtxExt::default() {
         if let Json::Obj(items) = &mut v {
             let e = &c.ext;
-            items.push((
-                "ext".into(),
-                obj(vec![
-                    ("paidCost", num(e.paid_cost)),
-                    ("gauge", opt_num(e.gauge)),
-                    (
-                        "sourceCard",
-                        e.source_card.map(card_id).unwrap_or(Json::Null),
+            let mut ext = vec![
+                ("paidCost", num(e.paid_cost)),
+                ("gauge", opt_num(e.gauge)),
+                (
+                    "sourceCard",
+                    e.source_card.map(card_id).unwrap_or(Json::Null),
+                ),
+                ("sourceCost", opt_num(e.source_cost)),
+                ("fused", Json::Bool(e.fused)),
+                ("eventCard", e.event_card.map(card_id).unwrap_or(Json::Null)),
+                (
+                    "slotCards",
+                    Json::Arr(
+                        e.slot_cards
+                            .iter()
+                            .map(|(i, c, o)| Json::Arr(vec![num(*i), card_id(*c), num(*o as i32)]))
+                            .collect(),
                     ),
-                    ("sourceCost", opt_num(e.source_cost)),
-                    ("fused", Json::Bool(e.fused)),
-                    ("eventCard", e.event_card.map(card_id).unwrap_or(Json::Null)),
-                    (
-                        "slotCards",
-                        Json::Arr(
-                            e.slot_cards
-                                .iter()
-                                .map(|(i, c, o)| {
-                                    Json::Arr(vec![num(*i), card_id(*c), num(*o as i32)])
-                                })
-                                .collect(),
-                        ),
-                    ),
-                    (
-                        "sourceOptions",
-                        e.source_options
-                            .map(|(c, u)| Json::Arr(vec![num(c as i32), num(u as i32)]))
-                            .unwrap_or(Json::Null),
-                    ),
-                ]),
-            ));
+                ),
+                (
+                    "sourceOptions",
+                    e.source_options
+                        .map(|(c, u)| Json::Arr(vec![num(c as i32), num(u as i32)]))
+                        .unwrap_or(Json::Null),
+                ),
+            ];
+            if let Some(n) = e.event_cost {
+                ext.push(("eventCost", num(n)));
+            }
+            if e.detached {
+                ext.push(("detached", Json::Bool(true)));
+            }
+            items.push(("ext".into(), obj(ext)));
         }
     }
     v
@@ -643,6 +657,7 @@ fn feff_json(e: &FEff) -> Json {
             ("attacker", num(*attacker)),
             ("target", target.map(num).unwrap_or_else(|| s("leader"))),
         ]),
+        FEff::AttackAbilitiesEnd => op("_attackAbilitiesEnd"),
         FEff::CombatEnd => op("_combatEnd"),
         FEff::EndTurn => op("_endTurn"),
         FEff::Cleanup => op("_cleanup"),
@@ -1091,6 +1106,14 @@ fn player_ext_of(e: &Json) -> R<PlayerExt> {
             }
             None => Default::default(),
         },
+        extra_pp_unspent: e.get("extraPpUnspent").is_some() && boolean(e, "extraPpUnspent")?,
+        banished: match e.get("banished") {
+            Some(_) => array(e, "banished")?
+                .iter()
+                .map(board_of)
+                .collect::<R<_>>()?,
+            None => Vec::new(),
+        },
     })
 }
 
@@ -1137,6 +1160,7 @@ fn board_of(v: &Json) -> R<OnBoard> {
             cycle: int(e, "cycle")? as u8,
             used_options: int(e, "usedOptions")? as u16,
             fused: boolean(e, "fused")?,
+            undead: e.get("undead").is_some() && boolean(e, "undead")?,
         };
     }
     match string(v, "kind")? {
@@ -1359,6 +1383,10 @@ fn ctx_of(v: &Json) -> R<Ctx> {
                 source_cost: opt_int(e, "sourceCost")?,
                 fused: boolean(e, "fused")?,
                 event_card: opt_card(e, "eventCard")?,
+                event_cost: match e.get("eventCost") {
+                    Some(_) => opt_int(e, "eventCost")?,
+                    None => None,
+                },
                 slot_cards: array(e, "slotCards")?
                     .iter()
                     .map(|x| match x {
@@ -1381,6 +1409,7 @@ fn ctx_of(v: &Json) -> R<Ctx> {
                     )),
                     _ => return Err("\"sourceOptions\" は [順の位置, 働いた印] の配列".to_string()),
                 },
+                detached: e.get("detached").is_some() && boolean(e, "detached")?,
             },
         },
     })
@@ -1396,6 +1425,7 @@ fn feff_of(v: &Json) -> R<FEff> {
                     _ => Some(int(v, "target")?),
                 },
             },
+            "_attackAbilitiesEnd" => FEff::AttackAbilitiesEnd,
             "_combatEnd" => FEff::CombatEnd,
             "_endTurn" => FEff::EndTurn,
             "_cleanup" => FEff::Cleanup,
@@ -1546,11 +1576,61 @@ mod tests {
             });
         }
         eprintln!("解決スタック・誘発待ち・付与された能力・変数・スロット・引いた条件のある局面: {seen:?}");
-        // 選択待ちの局面で変数を持つ文脈はまだ現れない（変数は選択を挟まずに使い切る能力だけ）
+        // 付与された能力（2）はランダムな試合では稀なので、下の granted_and_rule_flags で試す。
+        // 選択待ちの局面で変数を持つ文脈（3）はまだ現れない（変数は選択を挟まずに使い切る能力だけ）
         assert!(
-            seen.iter().enumerate().all(|(i, &n)| i == 3 || n > 0),
+            seen.iter()
+                .enumerate()
+                .all(|(i, &n)| i == 2 || i == 3 || n > 0),
             "試していない形があります: {seen:?}"
         );
+    }
+
+    /// ランダムな試合ではほとんど現れない状態（付与された能力と、2026-12-13 に足した印）も、書き出して読み込むと同じになる
+    #[test]
+    fn granted_and_rule_flags() {
+        let d = data();
+        // カードの能力が付与する能力すべて
+        let grants: Vec<&'static Ability> = d
+            .abilities
+            .iter()
+            .flat_map(|c| &c.abilities)
+            .flat_map(|a| &a.effects)
+            .filter_map(|e| match e {
+                Effect::Grant {
+                    abilities: Some(v), ..
+                } => Some(v),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(!grants.is_empty());
+        let mut s = crate::game::create_game([&d.decks[0].cards, &d.decks[1].cards], 1);
+        let follower = d
+            .cards
+            .iter()
+            .position(|c| c.ctype == CardType::Follower)
+            .expect("フォロワー") as CardIdx;
+        let mut b = s.new_board_card(follower, None);
+        b.granted = grants.clone();
+        b.ext.undead = true;
+        let gone = s.new_board_card(follower, None);
+        s.players[0].board.make_mut().push(b);
+        s.players[1].ext.banished.push(gone);
+        s.players[1].ext.extra_pp_unspent = true;
+        let mut ctx = Ctx::new(0, 1);
+        ctx.ext.detached = true;
+        ctx.ext.event_cost = Some(3);
+        s.queue.push_back(Queued {
+            ability: grants[0],
+            ctx,
+        });
+        let j = state_to_json(&s);
+        let back = state_from_json(&Json::parse(&j.stringify()).unwrap()).unwrap();
+        assert_eq!(state_to_json(&back).canonical(), j.canonical());
+        assert_eq!(back.players[0].board[0], s.players[0].board[0]);
+        assert_eq!(back.players[1].ext, s.players[1].ext);
+        assert_eq!(back.queue[0].ctx.ext, s.queue[0].ctx.ext);
     }
 
     #[test]

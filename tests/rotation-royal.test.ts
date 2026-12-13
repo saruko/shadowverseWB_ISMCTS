@@ -1,7 +1,7 @@
 // ローテーションのロイヤルのカード（src/cards/abilities/rotation/royal.ts）の最小シナリオ
 
 import { describe, expect, it } from "vitest";
-import { ALL_CARDS } from "../src/cards";
+import { ALL_CARDS, ALL_CRESTS } from "../src/cards";
 import { applyAction, leaderId, type GameState, type PlayerIndex } from "../src/engine";
 import {
   FILLER,
@@ -315,6 +315,20 @@ describe("第6弾", () => {
     const sol = follower(t, board(t, me)[1]!.iid)!;
     expect([sol.attack, sol.defense]).toEqual([4, 4]);
     expect(faithValue(t, me)).toBe(1);
+  });
+
+  it("クレストの上限（5つ）は信仰も数える（威風の行軍）", () => {
+    const withCrests = (n: number) => {
+      const { s, me } = setup({ deck: ["旧き天剣・イドメタ"] });
+      expect(faithValue(s, me)).toBe(0);
+      const others = ALL_CRESTS.filter((c) => !c.name.includes("威風の行軍")).slice(0, n);
+      others.forEach((c, i) =>
+        s.players[me].crests.push({ iid: 90000 + i, crestId: c.id, countdown: c.countdown ?? null, order: -10 + i, usedOncePerTurn: {} }),
+      );
+      return crestNames(play(s, toHand(s, me, "威風の行軍")), me);
+    };
+    expect(withCrests(3)).toHaveLength(4);
+    expect(withCrests(4)).toEqual(ALL_CRESTS.filter((c) => !c.name.includes("威風の行軍")).slice(0, 4).map((c) => c.id));
   });
 
   it("旧き天剣・イドメタ: 信仰値が足りなければ進化時は働かない", () => {
@@ -637,14 +651,14 @@ describe("第10弾", () => {
     expect(names(t, me)).toEqual(["無垢なる新聞売り"]);
   });
 
-  it("無垢なる新聞売り: エンハンス_4 でコピー（元の 2/1）を場に出す。ラストワードで『神域の物証』を出す", () => {
+  it("無垢なる新聞売り: エンハンス_4 でコピー（手札で変わった 2/2 のまま）を場に出す。ラストワードで『神域の物証』を出す", () => {
     const { s, me } = setup();
     const iid = toHand(s, me, "無垢なる新聞売り");
     let t = actClue(s, me);
     t = play(t, iid);
     expect(names(t, me)).toEqual(["無垢なる新聞売り", "無垢なる新聞売り"]);
     const c = board(t, me).find((x) => x.iid !== iid)!;
-    expect(stats(t, c.iid)).toEqual([2, 1]);
+    expect(stats(t, c.iid)).toEqual([2, 2]);
     // ラストワード（相手の場の新聞売りを破壊すると、相手の場に物証が出る）
     const u = setup();
     const f = toBoard(u.s, u.opp, "無垢なる新聞売り");
@@ -802,14 +816,14 @@ describe("第10弾", () => {
     expect(follower(t, iid)?.keywords).not.toContain("storm");
   });
 
-  it("表裏探偵・ノー・ライフ: 入れ替えて 7/5 ならコピー（5/6）は守護、これは疾走", () => {
+  it("表裏探偵・ノー・ライフ: 入れ替えて 7/5 ならコピー（7/5）は守護、これは疾走", () => {
     const { s, me } = setup();
     const iid = toHand(s, me, "表裏探偵・ノー・ライフ");
     let t = actClue(s, me);
     expect(handStats(t, me, iid)).toEqual([7, 5]);
     t = play(t, iid);
     const c = board(t, me).find((x) => x.iid !== iid)!;
-    expect(stats(t, c.iid)).toEqual([5, 6]);
+    expect(stats(t, c.iid)).toEqual([7, 5]);
     expect(follower(t, c.iid)?.keywords).toContain("ward");
     expect(follower(t, c.iid)?.keywords).not.toContain("bane");
     expect(follower(t, iid)?.keywords).toContain("storm");

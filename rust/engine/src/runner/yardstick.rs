@@ -42,25 +42,27 @@ use crate::state::{Action, GameState};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-/// 物差しの版（相手の手が変わって戻せないときに上げる）
-pub const VERSION: u32 = 3;
+/// 物差しの版（相手の手が変わって戻せないときに上げる。
+/// 4: ルールを wiki に合わせた修正（docs/rules.md、2026-12-13。同名クレスト・エクストラPP の取り消し等）で相手の手が変わった）
+pub const VERSION: u32 = 4;
 
 /// 相手どうしの決まった試合（`fingerprint`）の手順のハッシュ
-pub const FINGERPRINT: &str = "efc7e5ba";
+pub const FINGERPRINT: &str = "92ef20c3";
 
-/// 強い相手の物差しの版
-pub const STRONG_VERSION: u32 = 2;
+/// 強い相手の物差しの版（3: 2026-12-13 のルールの修正。VERSION の 4 と同じ）
+pub const STRONG_VERSION: u32 = 3;
 
 /// 強い相手どうしの決まった試合の手順のハッシュ
-pub const STRONG_FINGERPRINT: &str = "8492c675";
+pub const STRONG_FINGERPRINT: &str = "19510887";
 
 /// 凍結 bot の物差しの版（2: 2026-11-26 の能力調整（6 枚）で相手の手が変わった。デッキ・重みは 1 と同じ。2026-12-11。
-/// 3: 連携の判定と変身後の攻撃のルールの修正と、融合先の公開（docs/rules.md、2026-12-12）で相手の手が変わった）
-pub const BOT_VERSION: u32 = 3;
+/// 3: 連携の判定と変身後の攻撃のルールの修正と、融合先の公開（docs/rules.md、2026-12-12）で相手の手が変わった。
+/// 4: 2026-12-13 のルールの修正。VERSION の 4 と同じ）
+pub const BOT_VERSION: u32 = 4;
 
-/// 凍結 bot どうしの決まった試合の手順のハッシュ（版 1 は 1cc64184、版 2 は df235da4。
+/// 凍結 bot どうしの決まった試合の手順のハッシュ（版 1 は 1cc64184、版 2 は df235da4、版 3 は e2684528。
 /// 版 3 は融合先の公開を入れる前に一度 bf4a9d16 と書いたが、版 3 の行を測る前に書き直した）
-pub const BOT_FINGERPRINT: &str = "e2684528";
+pub const BOT_FINGERPRINT: &str = "138aae94";
 
 /// 凍結 bot の重み（2026-12-05 の DEFAULT_WEIGHTS と data/ai-weights.json を書き写したもの）
 const BOT_WEIGHTS: &str = include_str!("../../yardstick/bot-1-weights.json");

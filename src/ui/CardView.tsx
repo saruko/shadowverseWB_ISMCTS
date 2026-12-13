@@ -84,8 +84,8 @@ export function CardView({
   ].join(" ");
 
   const cost = hand ? handCost(hand) : card.cost;
-  // エンハンスが有効なら、エンハンスのコストを出し、元のコストをカッコで添える
-  const enhanced = hand && pp !== undefined && playCost(card, pp, hand) > cost ? playCost(card, pp, hand) : null;
+  // エンハンスが有効なら、エンハンスのコストを出し、元のコストをカッコで添える（コストが増えていると、エンハンスの方が小さいこともある）
+  const enhanced = hand && pp !== undefined && playCost(card, pp, hand) !== cost ? playCost(card, pp, hand) : null;
   const style = dragOffset ? { transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)` } : undefined;
 
   return (

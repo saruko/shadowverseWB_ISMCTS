@@ -4,6 +4,8 @@ export const LEADER_HP = 20;
 export const INITIAL_HAND = 4;
 export const HAND_LIMIT = 9;
 export const BOARD_LIMIT = 5;
+/** リーダーエリアに置けるクレストと信仰の合計 */
+export const CREST_LIMIT = 5;
 export const MAX_PP = 10;
 export const EP = 2;
 export const SEP = 2;

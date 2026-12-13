@@ -123,9 +123,9 @@ fn start_turn(s: &mut GameState, p: PlayerIndex) {
         h.fused_this_turn = false;
     }
 
-    // (2) クレストの「自分のターン開始時」の能力とクレストのカウントダウン（同じタイミング。docs/rules.md 11章）。
-    // カウントが0になるクレストの能力も働くよう、能力を先に誘発待ちに入れてからカウントを進める
-    fire_turn_start_parts(s, true, false);
+    // クレスト・場の「自分のターン開始時」の能力と直接召喚を先に誘発待ちに入れ、その後にカウントダウンを進める。
+    // カウントが0になったクレスト・アミュレットの【ラストワード】は、それらの後に解決する（docs/rules.md 11章）
+    fire_turn_start(s);
     let mut crests: Vec<(i32, Iid)> = s.players[p]
         .crests
         .iter()
@@ -144,7 +144,7 @@ fn start_turn(s: &mut GameState, p: PlayerIndex) {
         }
         let (crest, cycle, used) = (c.crest, c.cycle, c.used_options);
         s.players[p].crests.make_mut().remove(ci);
-        keep_source_options(s, iid, cycle, used);
+        detach_source(s, iid, cycle, used);
         for a in crest_abilities_of(crest) {
             if a.trigger.on() == On::LastWords {
                 s.queue.push_back(Queued {
@@ -154,8 +154,6 @@ fn start_turn(s: &mut GameState, p: PlayerIndex) {
             }
         }
     }
-    // (3) 場のカードの「自分のターン開始時」の能力とアミュレットのカウントダウン（同じタイミング）
-    fire_turn_start_parts(s, false, true);
     let mut amulets: Vec<(i32, Iid)> = s.players[p]
         .board
         .iter()
@@ -173,11 +171,16 @@ fn start_turn(s: &mut GameState, p: PlayerIndex) {
             c.countdown = Some(cd - 1);
             if cd - 1 <= 0 {
                 let (cycle, used) = (c.ext.cycle, c.ext.used_options);
-                keep_source_options(s, iid, cycle, used);
+                detach_source(s, iid, cycle, used);
                 leave_board(s, iid, LeaveReason::Destroy);
             }
         }
     }
+}
+
+/// ターン終了までのコスト変化があるか
+fn has_temp_cost(h: &HandCard) -> bool {
+    h.ext.temp_cost_mod != 0 || h.ext.temp_cost_set.is_some()
 }
 
 /// ターン終了時に切れる一時的な効果を消す
@@ -190,13 +193,20 @@ fn clear_turn_effects(s: &mut GameState) {
         if matches!(ext.leader_cap, Some((_, _, u)) if u != 0 && u <= turn) {
             ext.leader_cap = None;
         }
-        let pl = &s.players[p];
-        let hand_temp = |h: &HandCard| h.ext.temp_cost_mod != 0 || h.ext.temp_cost_set.is_some();
-        if pl.hand.iter().any(hand_temp) {
-            for h in s.players[p].hand.make_mut().iter_mut() {
+        let pl = &mut s.players[p];
+        if pl.hand.iter().any(has_temp_cost) {
+            for h in pl.hand.make_mut().iter_mut() {
                 h.ext.temp_cost_mod = 0;
                 h.ext.temp_cost_set = None;
             }
+        }
+        // デッキに戻したカードのコスト変化も同じときに切れる（docs/rules.md 11章）
+        if pl.deck_kept.iter().any(has_temp_cost) {
+            for h in pl.deck_kept.iter_mut() {
+                h.ext.temp_cost_mod = 0;
+                h.ext.temp_cost_set = None;
+            }
+            pl.deck_kept.retain(hand_state_changed);
         }
         let changes = |c: &OnBoard| {
             c.temp_keywords != Kw::EMPTY
@@ -240,10 +250,8 @@ fn has_turn_effects(s: &GameState) -> bool {
                     && (c.temp_attack != 0
                         || matches!(c.cannot_attack_until, Some(u) if u <= s.turn)))
                 || board_turn_ext(c, s.turn)
-        }) || pl
-            .hand
-            .iter()
-            .any(|h| h.ext.temp_cost_mod != 0 || h.ext.temp_cost_set.is_some())
+        }) || pl.hand.iter().any(has_temp_cost)
+            || pl.deck_kept.iter().any(has_temp_cost)
             || matches!(pl.ext.leader_cap, Some((_, _, u)) if u != 0 && u <= s.turn)
     })
 }
@@ -279,6 +287,16 @@ fn has_turn_end_trigger(s: &GameState) -> bool {
     })
 }
 
+/// 増えた1点を使い切らずにターンを終えたら、エクストラPPの使用を取り消す（docs/rules.md 4章）
+fn cancel_unspent_extra_pp(s: &mut GameState) {
+    let pl = &mut s.players[s.active];
+    if pl.ext.extra_pp_unspent {
+        pl.ext.extra_pp_unspent = false;
+        pl.extra_pp_available = true;
+        pl.pp -= 1;
+    }
+}
+
 fn end_turn_cleanup(s: &mut GameState) {
     clear_turn_effects(s);
     let next = opponent(s.active);
@@ -294,7 +312,8 @@ pub fn resolve_turn_end(prev: &GameState) -> Option<GameState> {
     {
         return None;
     }
-    if !has_turn_end_trigger(prev) {
+    // 使い切っていないエクストラPPがあれば、取り消しのために近道を使わない（FEff::EndTurn で取り消す）
+    if !has_turn_end_trigger(prev) && !prev.players[prev.active].ext.extra_pp_unspent {
         if !has_turn_effects(prev) {
             return None;
         }
@@ -320,7 +339,10 @@ pub(crate) fn handle_internal(s: &mut GameState, controller: PlayerIndex, eff: F
             let drawn = s.draw_cards(a, 1, None, None);
             after_draw(s, a, &drawn);
         }
-        FEff::EndTurn => fire_turn_end(s),
+        FEff::EndTurn => {
+            cancel_unspent_extra_pp(s);
+            fire_turn_end(s);
+        }
         FEff::Cleanup => end_turn_cleanup(s),
         FEff::FinishMulligan => {
             s.phase = Phase::Main;
@@ -329,6 +351,12 @@ pub(crate) fn handle_internal(s: &mut GameState, controller: PlayerIndex, eff: F
             push_start_turn(s, f);
         }
         FEff::Combat { attacker, target } => combat(s, attacker, target),
+        FEff::AttackAbilitiesEnd => {
+            // 【攻撃時】【交戦時】で攻撃先を破壊していれば、誘発した能力（ラストワード等）より先にぶっとばし
+            if s.attack.is_some_and(|at| at.defender_destroyed) {
+                combat_end(s);
+            }
+        }
         FEff::CombatEnd => combat_end(s),
         FEff::Dsl(_) => unreachable!(),
     }
@@ -336,25 +364,25 @@ pub(crate) fn handle_internal(s: &mut GameState, controller: PlayerIndex, eff: F
 
 // ---- 判定 ----
 
-/// プレイに必要なPP。エンハンスはPPが足りれば必ず適用される（複数あれば払える最も大きいもの）
+/// プレイに必要なPP。エンハンスはPPが足りれば必ず適用され、手札でのコスト変化の影響を受けない（複数あれば払える最も大きいもの）
 pub fn play_cost(c: &Card, pp: i32, hand: Option<&HandCard>) -> i32 {
-    let cost = match hand {
-        Some(h) => hand_cost(h),
-        None => c.cost,
-    };
-    if c.enhance_levels.len() > 1 {
-        return c
-            .enhance_levels
-            .iter()
-            .rev()
-            .find(|&&e| pp >= e && e > cost)
-            .copied()
-            .unwrap_or(cost);
+    let enhance = c.enhance_levels.iter().rev().find(|&&e| pp >= e);
+    match (enhance, hand) {
+        (Some(&e), _) => e,
+        (None, Some(h)) => hand_cost(h),
+        (None, None) => c.cost,
     }
-    match c.enhance {
-        Some(e) if pp >= e && e > cost => e,
-        _ => cost,
-    }
+}
+
+/// フォロワーの【ファンファーレ】や【エンハンス】が働かないか（クレスト。docs/rules.md 12章）
+fn fanfare_suppressed(pl: &PlayerState, c: &Card, form: PlayForm) -> bool {
+    c.ctype == CardType::Follower
+        && form == PlayForm::Normal
+        && pl.crests.iter().any(|x| {
+            data().crest_abilities[x.crest as usize]
+                .as_ref()
+                .is_some_and(|a| a.suppress_fanfare)
+        })
 }
 
 /// プレイの形（docs/rules.md 12章: アクセラレート・結晶は PP が元のコストに足りないときだけ）
@@ -455,9 +483,7 @@ fn spell_has_targets(
         let cd = card(cid);
         let pl = &t.players[p];
         let (_, cost) = play_form(cd, cid, pl.pp, &removed);
-        ctx.enhanced = form == PlayForm::Normal
-            && cd.enhance_levels.contains(&cost)
-            && cost > hand_cost(&removed);
+        ctx.enhanced = form == PlayForm::Normal && cd.enhance_levels.contains(&cost);
         ctx.ext.paid_cost = cost;
         ctx.ext.gauge = Some(pl.turn_count + removed.ext.gauge_evolves);
         ctx.ext.source_card = Some(cid);
@@ -504,7 +530,10 @@ fn can_play(s: &GameState, p: PlayerIndex, hi: usize, scratch: &mut Option<GameS
     if abilities_of(h.card).unplayable {
         return false;
     }
-    let (form, cost) = play_form(c, h.card, pl.pp, h);
+    let (form, mut cost) = play_form(c, h.card, pl.pp, h);
+    if fanfare_suppressed(pl, c, form) {
+        cost = hand_cost(h);
+    }
     if cost > pl.pp {
         return false;
     }
@@ -1006,6 +1035,7 @@ pub fn apply_in_place(s: &mut GameState, action: &Action) {
             Action::ExtraPp => {
                 let pl = &mut s.players[s.active];
                 pl.extra_pp_available = false;
+                pl.ext.extra_pp_unspent = true;
                 pl.pp += 1;
             }
             Action::EndTurn => push_end_turn(s),
@@ -1044,23 +1074,21 @@ fn apply_play(s: &mut GameState, iid: Iid) {
     let pl = &mut s.players[p];
     let (form, cost) = play_form(cd, h.card, pl.pp, &h);
     // 自分のフォロワーの【ファンファーレ】や【エンハンス】は働かない（クレスト。docs/rules.md 12章）
-    let suppressed = cd.ctype == CardType::Follower
-        && form == PlayForm::Normal
-        && pl.crests.iter().any(|c| {
-            data().crest_abilities[c.crest as usize]
-                .as_ref()
-                .is_some_and(|a| a.suppress_fanfare)
-        });
-    let enhanced = form == PlayForm::Normal
-        && cd.enhance_levels.contains(&cost)
-        && cost > hand_cost(&h)
-        && !suppressed;
+    let suppressed = fanfare_suppressed(pl, cd, form);
+    let enhanced = form == PlayForm::Normal && cd.enhance_levels.contains(&cost) && !suppressed;
     // ファンファーレ・エンハンスが働かないときは、エンハンスではなく元のコストで払う（docs/rules.md 12章）
     let cost = if suppressed { hand_cost(&h) } else { cost };
-    pl.pp -= cost;
+    s.spend_pp(p, cost);
+    // アクセラレート・結晶でプレイしたカードは、その形のコストが元のコスト（docs/rules.md 12章）
+    let original = if form == PlayForm::Normal {
+        cd.cost
+    } else {
+        cost
+    };
+    let pl = &mut s.players[p];
     pl.combo += 1;
     if pl.ext.rotation {
-        pl.ext.played_costs |= 1u32 << cd.cost.clamp(0, 31);
+        pl.ext.played_costs |= 1u32 << original.clamp(0, 31);
         let v = pl.ext.played.make_mut();
         let at = v.partition_point(|&x| x <= h.card);
         v.insert(at, h.card);
@@ -1108,24 +1136,14 @@ fn apply_play(s: &mut GameState, iid: Iid) {
         } else {
             push_own_abilities(s, cid, On::Spell, &ctx);
         }
-        fire_ally_play(s, p, iid, cid, CardType::Spell, enhanced);
+        fire_ally_play(s, p, iid, cid, CardType::Spell, enhanced, original);
         return;
     }
-    let mut b = s.new_board_card(cid, Some(&h));
-    if form == PlayForm::Crystallize {
-        // 結晶: カウントダウンアミュレットとして場に出る
-        b.is_follower = false;
-        b.ext.crystal = true;
-        b.keywords = Kw::EMPTY;
-        b.countdown = abilities_of(cid)
-            .crystallize
-            .as_ref()
-            .and_then(|a| a.countdown);
-        b.attack = 0;
-        b.defense = 0;
-        b.max_defense = 0;
-        b.max_attacks = 0;
-    }
+    let b = if form == PlayForm::Crystallize {
+        s.new_crystal(cid, Some(&h))
+    } else {
+        s.new_board_card(cid, Some(&h))
+    };
     let fanfare = if suppressed {
         Vec::new()
     } else {
@@ -1143,9 +1161,12 @@ fn apply_play(s: &mut GameState, iid: Iid) {
             s.players[p].ext.entered.len() as i32 + 1,
         );
     }
-    enter_board(s, p, b);
+    // 「カードをプレイしたとき」は、ほかのカードの「場に出たとき」より先（docs/rules.md 11章）
+    place_on_board(s, p, b);
     push_abilities(s, &fanfare, &ctx);
-    fire_ally_play(s, p, iid, cid, played_as, enhanced);
+    fire_ally_play(s, p, iid, cid, played_as, enhanced, original);
+    fire_entered(s, p, iid);
+    note_event_card(s, p, iid, cid, original);
 }
 
 fn apply_attack(s: &mut GameState, attacker_iid: Iid, target: AttackTarget) {
@@ -1166,8 +1187,7 @@ fn apply_attack(s: &mut GameState, attacker_iid: Iid, target: AttackTarget) {
     }
     let a = &mut s.players[p].board.make_mut()[ai];
     a.attacks_this_turn += 1;
-    a.keywords = a.keywords.without(AMBUSH); // 攻撃すると潜伏を失う
-    a.ext.timed_keywords = a.ext.timed_keywords.without(AMBUSH);
+    a.lose_ambush();
     let (a_card, a_super, a_attack, a_x) = (
         a.card,
         a.evolve == Evolve::SuperEvolved,
@@ -1181,7 +1201,7 @@ fn apply_attack(s: &mut GameState, attacker_iid: Iid, target: AttackTarget) {
         Vec::new()
     };
 
-    // 戦闘は【攻撃時】【交戦時】の能力の後（処理順は未確認）
+    // 【攻撃時】【交戦時】の能力 → ぶっとばし → 誘発した能力 → 戦闘の順（docs/rules.md 11章）
     s.attack = target.map(|t| AttackInProgress {
         attacker: attacker_iid,
         defender: t,
@@ -1199,6 +1219,7 @@ fn apply_attack(s: &mut GameState, attacker_iid: Iid, target: AttackTarget) {
         ],
         Ctx::new(p, attacker_iid),
     );
+    push_internal(s, &[FEff::AttackAbilitiesEnd], Ctx::new(p, attacker_iid));
     let event_id = target.unwrap_or(leader_id(opponent(p)));
     let attacker_ctx = |event: Iid| {
         let mut c = Ctx::new(p, attacker_iid);
@@ -1225,11 +1246,8 @@ fn apply_attack(s: &mut GameState, attacker_iid: Iid, target: AttackTarget) {
         }
     }
     let _ = a_card;
-    // 「自分（相手）のフォロワーが攻撃するとき」は戦闘より先、【攻撃時】の後に解決する（docs/rules.md 12章）
-    let attack_triggers = fire_attack_triggers(s, attacker_iid, target.is_none());
-    for q in attack_triggers.into_iter().rev() {
-        push_abilities(s, &[q.ability], &q.ctx);
-    }
+    // 「自分（相手）のフォロワーが攻撃するとき」は誘発待ちに入れる（【攻撃時】の後、戦闘より先に解決する）
+    fire_attack_triggers(s, attacker_iid, target.is_none());
     for (ab, ctx) in triggered.into_iter().rev() {
         push_abilities(s, &[ab], &ctx);
     }
@@ -1245,7 +1263,7 @@ fn combat(s: &mut GameState, attacker_iid: Iid, target: AttackTarget) {
         let drain = a.has_keyword(DRAIN);
         let dealt = damage_leader(s, opponent(p), amount);
         if drain {
-            heal_leader(s, p, dealt);
+            drain_leader(s, p, dealt);
         }
         s.check_leaders();
         return;
@@ -1260,7 +1278,7 @@ fn combat(s: &mut GameState, attacker_iid: Iid, target: AttackTarget) {
         .map(|a| a.has_keyword(DRAIN))
         .unwrap_or(false)
     {
-        heal_leader(s, p, dealt);
+        drain_leader(s, p, dealt);
     }
     // 必殺: 戦闘ダメージを0以上与えたフォロワーを破壊（0ダメージでも破壊）。必殺は効果による破壊
     let a_bane = s
@@ -1270,16 +1288,11 @@ fn combat(s: &mut GameState, attacker_iid: Iid, target: AttackTarget) {
     let d_bane = s.follower(t).map(|d| d.has_keyword(BANE)).unwrap_or(false);
     let destroy_defender = a_bane && !immune_to_effect_destroy(s, t);
     let destroy_attacker = d_bane && !immune_to_effect_destroy(s, attacker_iid);
-    // 体力0以下のものと一緒に、手番のプレイヤーのフォロワーから破壊する
-    if destroy_attacker
-        && s.follower(attacker_iid)
-            .map(|a| a.defense > 0)
-            .unwrap_or(false)
-    {
-        leave_board(s, attacker_iid, LeaveReason::Destroy);
-    }
-    if destroy_defender && s.follower(t).map(|d| d.defense > 0).unwrap_or(false) {
-        leave_board(s, t, LeaveReason::Destroy);
+    // 必殺で倒れるものと体力0以下のものを一緒に、攻撃側から破壊する（docs/rules.md 11章「ラストワード」）
+    for (iid, by_bane) in [(attacker_iid, destroy_attacker), (t, destroy_defender)] {
+        if by_bane || s.follower(iid).is_some_and(|f| f.defense <= 0) {
+            leave_board(s, iid, LeaveReason::Destroy);
+        }
     }
 }
 
@@ -1352,7 +1365,7 @@ fn apply_act(s: &mut GameState, iid: Iid) {
     let Some((ability, cost)) = act_ability(&s.players[p].board[ai]) else {
         return;
     };
-    s.players[p].pp -= cost;
+    s.spend_pp(p, cost);
     s.players[p].board.make_mut()[ai].acted_this_turn = true;
     // 「このターン中に自分が（証拠・）アミュレットを【アクト】していたなら」（第10弾。ローテーションの対戦だけ記録する）
     if s.players[p].ext.rotation {

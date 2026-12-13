@@ -222,9 +222,9 @@ export interface PlayerState {
   mulliganDone: boolean;
   /**
    * エンジンが持つ付加情報（既定のままなら省く。rust/engine/src/state_json.rs の player_ext_json）。
-   * TypeScript で読むのは rotation（デッキにスターター以外のカードがある）だけで、ほかの項目はそのまま受け渡す
+   * TypeScript で読むのは rotation（デッキにスターター以外のカードがある）と faith（信仰があるか）だけで、ほかの項目はそのまま受け渡す
    */
-  ext?: { rotation?: boolean };
+  ext?: { rotation?: boolean; faith?: object | null };
   /** 伏せたカードに公開された変更の記録（無ければ省く） */
   publicMods?: PublicMod[];
 }
@@ -252,6 +252,8 @@ export interface EffectContext {
 /** エンジン内部の処理（能力の DSL の外） */
 export type InternalEffect =
   | { op: "_combat"; attacker: number; target: number | "leader" }
+  /** 【攻撃時】【交戦時】の能力の後（攻撃先を破壊していれば、誘発した能力より先にぶっとばし） */
+  | { op: "_attackAbilitiesEnd" }
   /** 戦闘の後処理（ぶっとばし） */
   | { op: "_combatEnd" }
   | { op: "_endTurn" }

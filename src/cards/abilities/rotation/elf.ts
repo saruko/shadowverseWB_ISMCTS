@@ -21,7 +21,7 @@ import {
   buff,
   choose,
   combo,
-  copy,
+  exactCopy,
   costChange,
   costChangeTemp,
   count,
@@ -91,7 +91,7 @@ const sendoFx = [summon("フェアリー", 3)];
 const mirokuFx = [mode([addToHand("フェアリー", 2)], [gainPp(2)], [distribute(oppFollowers(), 3)])];
 const saihaishaFx = [choose(oppFollowers()), damage(slot(), 4), addCombo1];
 const citrusFx = [summon("フェアリー", 2)];
-const spaMonkeyFx = [copy(fromZone("hand", "opponent", "random"), 1, "hand", { hidden: true })];
+const spaMonkeyFx = [exactCopy(fromZone("hand", "opponent", "random"), 1, "hand", { hidden: true })];
 
 // ---- 第10弾で使う部品 ----
 /**
@@ -199,10 +199,10 @@ export const ELF_ROT: Record<string, CardAbilities> = {
   [id("天踏む《吊るされた男》・ローフラッド")]: {
     abilities: [
       fanfare(buff(THIS, COMBO, COMBO)),
-      onEvolve(discard(handCards()), copy(fromZone("deck", "opponent", "random"), 6, "hand", { hidden: true })),
+      onEvolve(discard(handCards()), exactCopy(fromZone("deck", "opponent", "random"), 6, "hand", { hidden: true })),
       onSuperEvolveInstead(
         discard(handCards()),
-        copy(fromZone("deck", "opponent", "random"), 6, "hand", { hidden: true, slot: "c" }),
+        exactCopy(fromZone("deck", "opponent", "random"), 6, "hand", { hidden: true, slot: "c" }),
         costChange(slot("c"), -1),
       ),
     ],
@@ -242,7 +242,7 @@ export const ELF_ROT: Record<string, CardAbilities> = {
   },
 
   // ---- 第7弾 ----
-  [id("グロースベア")]: { abilities: [fanfare(copy(FROM_THIS, 1, "board"))], damageCap: { atLeast: 4, to: 3 } },
+  [id("グロースベア")]: { abilities: [fanfare(exactCopy(FROM_THIS, 1, "board"))], damageCap: { atLeast: 4, to: 3 } },
   [id("エルフトラッパー")]: {
     abilities: [fanfare(choose(handCards()), returnToDeck(slot()), addToHand("フェアリー", 2))],
   },

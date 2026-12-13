@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ALL_CARDS } from "../src/cards";
+import { ALL_CARDS, ALL_CRESTS } from "../src/cards";
 import {
   applyAction,
   createGame,
@@ -123,6 +123,51 @@ describe("選択", () => {
   });
 });
 
+describe("「相手は能力でこれしか選べない」（ロイド）", () => {
+  it("2枚を選ぶ能力では、1枚目はロイドに決まり、2枚目はほかから選ぶ（シルヴィアの超進化）", () => {
+    const { s, me, opp } = setup();
+    s.players[me].turnCount = 7;
+    const a = toBoard(s, opp, "キャラバンマンモス");
+    const lloyd = toBoard(s, opp, "ロイド");
+    const b = toBoard(s, opp, "キャラバンマンモス");
+    const sylvia = toBoard(s, me, "箱庭の断罪者・シルヴィア");
+    let t = applyAction(s, { type: "superEvolve", iid: sylvia.iid });
+    expect(t.pending).toMatchObject({ kind: "choose", candidates: [a.iid, b.iid], count: 1 });
+    t = applyAction(t, { type: "choose", targets: [b.iid] });
+    expect(follower(t, lloyd.iid)).toBeUndefined();
+    expect(board(t, opp).map((c) => c.iid)).toEqual([a.iid]);
+  });
+});
+
+describe("攻撃の処理順", () => {
+  it("【攻撃時】で破壊された相手の【交戦時】は働かない（メドゥーサ → リノ）", () => {
+    const { s, me, opp } = setup();
+    const medusa = toBoard(s, me, "猛毒姫・メドゥーサ");
+    const lino = toBoard(s, opp, "煌翼のフェザーフォルク・リノ");
+    const t = applyAction(s, { type: "attack", attacker: medusa.iid, target: lino.iid });
+    expect(board(t, opp)).toEqual([]);
+    expect(t.players[me].leaderHp).toBe(20);
+  });
+
+  it("【攻撃時】で破壊したときも、ぶっとばしはラストワードより先（メドゥーサ → ココ）", () => {
+    const { s, me, opp } = setup();
+    const medusa = toBoard(s, me, "猛毒姫・メドゥーサ", { evolve: "superEvolved" });
+    const coco = toBoard(s, opp, "番犬の左腕・ココ"); // 【ラストワード】自分のリーダーを2回復
+    s.players[opp].leaderHp = 1;
+    const t = applyAction(s, { type: "attack", attacker: medusa.iid, target: coco.iid });
+    expect(t).toMatchObject({ phase: "ended", winner: me });
+  });
+
+  it("相打ちでは、相手を必殺で倒したときも攻撃側のラストワードが先（ミミ → ココ）", () => {
+    const { s, me, opp } = setup();
+    const mimi = toBoard(s, me, "番犬の右腕・ミミ", { keywords: ["rush", "bane"] }); // 【ラストワード】相手のリーダーに2ダメージ
+    const coco = toBoard(s, opp, "番犬の左腕・ココ", { defense: 5, maxDefense: 5 });
+    s.players[opp].leaderHp = 2;
+    const t = applyAction(s, { type: "attack", attacker: mimi.iid, target: coco.iid });
+    expect(t).toMatchObject({ phase: "ended", winner: me });
+  });
+});
+
 describe("誘発", () => {
   it("ラストワードは破壊されたときに働き、消滅では働かない", () => {
     const { s, me, opp } = setup();
@@ -237,6 +282,50 @@ describe("進化", () => {
 });
 
 describe("リソース・キーワード能力", () => {
+  it("潜伏は、自分の能力でダメージを与えても失われる（アンストッパブルガンナーの進化時）", () => {
+    const { s, me, opp } = setup();
+    s.players[me].turnCount = 5;
+    const gunner = toBoard(s, me, "アンストッパブルガンナー", { keywords: ["ambush"] });
+    const none = applyAction(s, { type: "evolve", iid: gunner.iid });
+    expect(follower(none, gunner.iid)?.keywords).toContain("ambush"); // ダメージを与える相手がいない
+    toBoard(s, opp, "キャラバンマンモス");
+    const t = applyAction(s, { type: "evolve", iid: gunner.iid });
+    expect(follower(t, gunner.iid)?.keywords).not.toContain("ambush");
+  });
+
+  it("リアニメイトで出たフォロワーは死者タイプを持つ（ムカンが必殺を付ける）", () => {
+    const { s, me } = setup();
+    toBoard(s, me, "瞑地の天宮・ムカン"); // 自分の死者・フォロワーが場に出たとき、それは【必殺】を持つ
+    s.players[me].graveyardFollowers = [id("王家の御者")];
+    let t = applyAction(s, { type: "play", iid: toHand(s, me, "カオティックカース") });
+    t = applyAction(t, { type: "mode", index: 1 });
+    expect(names(t, me)).toEqual(["瞑地の天宮・ムカン", "王家の御者"]);
+    expect((board(t, me)[1] as FollowerOnBoard).keywords).toContain("bane");
+  });
+
+  it("リアニメイトは、同じコストなら破壊された枚数が多いカードほど出やすい", () => {
+    let coachman = 0;
+    for (let seed = 1; seed <= 60; seed++) {
+      const { s, me } = setup(seed);
+      s.players[me].graveyardFollowers = ["王家の御者", "王家の御者", "王家の御者", "アンストッパブルガンナー"].map(id);
+      const t = applyAction(s, { type: "play", iid: toHand(s, me, "カオティックカース") });
+      if (names(applyAction(t, { type: "mode", index: 1 }), me)[0] === "王家の御者") coachman++;
+    }
+    // 3/4 なら平均 45、種類ごとに均等なら平均 30
+    expect(coachman).toBeGreaterThan(35);
+    expect(coachman).toBeLessThan(56);
+  });
+
+  it("手札のカードのコピーは、手札で付いた強化も引き継ぐ（ララミア）", () => {
+    const { s, me } = setup();
+    const af = toHand(s, me, "アタックアーティファクト"); // 5/1
+    Object.assign(s.players[me].hand.find((h) => h.iid === af)!, { attackMod: 2, defenseMod: 3 });
+    const t = applyAction(s, { type: "play", iid: toHand(s, me, "ブーストエクステンド・ララミア") });
+    expect(names(t, me)).toEqual(["ブーストエクステンド・ララミア", "アタックアーティファクト"]);
+    expect(board(t, me)[1]).toMatchObject({ attack: 7, defense: 4, maxDefense: 4 });
+    expect(t.players[me].hand.map((h) => h.iid)).toEqual([af]);
+  });
+
   it("土の印は1枚にまとまり、土の秘術でスタックを消費する", () => {
     const { s, me } = setup();
     let t = applyAction(s, { type: "play", iid: toHand(s, me, "魔女の錬金釜") });
@@ -397,6 +486,40 @@ describe("リソース・キーワード能力", () => {
     expect(t.players[me].crests).toEqual([]);
   });
 
+  it("クレストは5つまで。超えた分は付かず、今あるものはそのまま（バルト）", () => {
+    const held = (n: number) => {
+      const { s, me } = setup();
+      const others = ALL_CRESTS.filter((c) => /カゲミツ|ノノ|ラピス|エース|アリア/.test(c.name)).slice(0, n);
+      expect(others).toHaveLength(n);
+      others.forEach((c, i) =>
+        s.players[me].crests.push({ iid: 90000 + i, crestId: c.id, countdown: c.countdown ?? null, order: -10 + i, usedOncePerTurn: {} }),
+      );
+      return { s, me, ids: others.map((c) => c.id) };
+    };
+    const crestIds = (s: GameState, p: PlayerIndex) => s.players[p].crests.map((c) => c.crestId);
+    const playBalt = (s: GameState, me: PlayerIndex) =>
+      applyAction(s, { type: "play", iid: toHand(s, me, "闇の賞金稼ぎ・バルト") });
+
+    const four = held(4);
+    expect(crestIds(playBalt(four.s, four.me), four.me)).toHaveLength(5);
+
+    const five = held(5);
+    const t = playBalt(five.s, five.me);
+    expect(crestIds(t, five.me)).toEqual(five.ids);
+    expect(board(t, five.me)).toHaveLength(1); // フォロワーは場に出る
+  });
+
+  it("同名のクレストは重ねて持てず、カウントダウンも変わらない（バルト）", () => {
+    const { s, me } = setup();
+    let t = applyAction(s, { type: "play", iid: toHand(s, me, "闇の賞金稼ぎ・バルト") });
+    expect(t.players[me].crests).toHaveLength(1);
+    t.players[me].crests[0]!.countdown = 1;
+    t.players[me].pp = 10;
+    const before = t.players[me].crests;
+    t = applyAction(t, { type: "play", iid: toHand(t, me, "闇の賞金稼ぎ・バルト") });
+    expect(t.players[me].crests).toEqual(before);
+  });
+
   it("アポカリプスデッキ", () => {
     const { s, me } = setup();
     const t = applyAction(s, { type: "play", iid: toHand(s, me, "最果ての罪・サタン") });
@@ -439,6 +562,19 @@ describe("手札から山札に戻したカード", () => {
     }
     expect(hand(t, me, blaze)).toMatchObject({ boosts: 2, costMod: -2, revealed: false });
     expect(t.players[me].deck.some((c) => c.kept)).toBe(false);
+  });
+
+  it("ターン終了までのコスト変化は、山札に戻した後もそのターンの終了時に切れる", () => {
+    const { s, me } = setup();
+    const blaze = toHand(s, me, "ブレイズデストロイヤー");
+    const ext = { gaugeEvolves: 0, costSet: null, tempCostMod: -3, tempCostSet: null, lostLastWords: false };
+    hand(s, me, blaze)!.ext = ext;
+    s.players[me].deck.push({ iid: blaze, cardId: id("ブレイズデストロイヤー"), kept: s.players[me].hand.pop()! });
+    const kept = (x: GameState) => x.players[me].deck.find((c) => c.iid === blaze)?.kept;
+    expect(kept(s)?.ext?.tempCostMod).toBe(-3);
+    const t = applyAction(s, { type: "endTurn" });
+    expect(t.players[me].deck.some((c) => c.iid === blaze)).toBe(true);
+    expect(kept(t)).toBeUndefined();
   });
 
   it("山札のカードのコストは手札で変化したコストで見る（裁決のアナテマ・ロデオ）", () => {

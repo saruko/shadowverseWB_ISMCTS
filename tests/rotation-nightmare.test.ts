@@ -434,15 +434,16 @@ describe("その他の複雑なカード", () => {
     expect(u.players[b.me].hand.map((h) => h.costMod)).toEqual([0, 0]);
   });
 
-  it("『最強』の魅惑: 相手のフォロワーを消滅し、そのコピーを自分の場に出す", () => {
+  it("『最強』の魅惑: 相手のフォロワーを消滅し、そのコピー（強化・ダメージ・進化の状態も同じ）を自分の場に出す", () => {
     const { s, me, opp } = setup();
     const o = toBoard(s, opp, "燃え滾る闘志・フェザー");
-    if (o.kind === "follower") o.attack = 9;
+    if (o.kind === "follower") Object.assign(o, { attack: 9, defense: 2, maxDefense: 6, evolve: "evolved", attacksThisTurn: 1 });
     const t = play(s, toHand(s, me, "『最強』の魅惑"));
     expect(names(t, opp)).toEqual([]);
     expect(t.players[opp].graveyard).toBe(0);
     expect(names(t, me)).toEqual(["燃え滾る闘志・フェザー"]);
-    expect((board(t, me)[0] as FollowerOnBoard).attack).toBe(5);
+    expect(board(t, me)[0]).toMatchObject({ attack: 9, defense: 2, maxDefense: 6, evolve: "evolved", attacksThisTurn: 0 });
+    expect(board(t, me)[0]!.iid).not.toBe(o.iid);
   });
 
   it("渇命の破壊者: 選ぶフォロワーがいなければ進化しない", () => {

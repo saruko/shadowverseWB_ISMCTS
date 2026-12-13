@@ -295,6 +295,34 @@ describe("破壊されたアミュレット", () => {
     expect(names(t, opp)).toEqual([]);
   });
 
+  it("翼天の変貌・オルメリオ: 破壊されたアミュレットのラストワードが先、オルメリオの能力が後", () => {
+    const { s, me } = setup({ turn: 10 });
+    const o = toBoard(s, me, "翼天の変貌・オルメリオ");
+    for (const n of ["神紋ユラティオ", "神紋ユラティオ", "獣姫の誓約"]) toBoard(s, me, n);
+    const t = applyAction(s, { type: "evolve", iid: o.iid });
+    // 3枚目（獣姫の誓約）のラストワード → オルメリオの（3）
+    expect(names(t, me)).toEqual(["翼天の変貌・オルメリオ", "ホーリーフレイムタイガー", "ホーリーファルコン"]);
+  });
+
+  it("崇高の憎悪・カンディマ: 破壊された結晶は、結晶のコストのアミュレットとして数え、結晶として出る", () => {
+    const { s, me } = setup();
+    s.players[me].destroyedAmulets = [rid("崇拝の聖騎士")]; // 本体6、結晶1
+    const t = play(s, toHand(s, me, "崇高の憎悪・カンディマ"));
+    expect(names(t, me)).toEqual(["崇高の憎悪・カンディマ", "崇拝の聖騎士"]);
+    expect(board(t, me)[1]).toMatchObject({ kind: "amulet", countdown: 3 });
+  });
+
+  it("翼天の変貌・オルメリオ: 誘発した後、解決する前に場を離れたら働かない（リアントースで一緒に破壊）", () => {
+    const { s, me, opp } = setup();
+    const amulet = toBoard(s, me, "無欠の時計");
+    const o = toBoard(s, me, "翼天の変貌・オルメリオ");
+    const e1 = toBoard(s, opp, "燃え滾る闘志・フェザー");
+    const e2 = toBoard(s, opp, "燃え滾る闘志・フェザー");
+    const t = play(s, toHand(s, me, "旧き天書・リアントース"), [amulet.iid, o.iid, e1.iid]);
+    expect(names(t, me)).toEqual(["旧き天書・リアントース"]);
+    expect(follower(t, e2.iid)?.defense).toBe(4);
+  });
+
   it("旧き天書・リアントース: 信仰はデッキに入れると付き、自分のアミュレットが破壊されると+1。ターン終了時に10払って『天書の深淵』", () => {
     const { s, me } = setup({ deck: ["旧き天書・リアントース"] });
     expect(pext(s, me).faith?.value).toBe(0);
@@ -330,6 +358,17 @@ describe("破壊されたアミュレット", () => {
     expect(names(t, me)).not.toContain("神紋ユラティオ");
   });
 
+  it("旧き天書・リアントース: 【土の印】アミュレットは能力で破壊されず、相手のものは選べない", () => {
+    const { s, me, opp } = setup();
+    const mine = toBoard(s, me, "魔女の錬金釜");
+    const theirs = toBoard(s, opp, "魔女の錬金釜");
+    toBoard(s, opp, "燃え滾る闘志・フェザー");
+    const t = play(s, toHand(s, me, "旧き天書・リアントース")); // 候補は自分の錬金釜と相手のフォロワーだけ
+    expect(t.pending).toBeNull();
+    expect(board(t, me).map((c) => c.iid)).toContain(mine.iid);
+    expect(board(t, opp).map((c) => c.iid)).toEqual([theirs.iid]);
+  });
+
   it("天書の深淵: 自分のアミュレットを選んだら相手のリーダーに2ダメージで手札に戻る。相手のカードなら破壊だけ", () => {
     const { s, me, opp } = setup();
     const a = toBoard(s, me, "神紋ユラティオ");
@@ -356,6 +395,16 @@ describe("回復・ドローで誘発", () => {
     expect(follower(t, k.iid)?.evolve).toBe("evolved");
     expect(names(t, opp)).toEqual([]);
     expect(names(t, me)).toEqual(["条規の構成員", "誓言の幹部", "威徳の至聖", "清純なる白狐"]);
+  });
+
+  it("【ドレイン】で与えたダメージが0でも「回復したとき」は働く（条規の構成員）", () => {
+    const { s, me } = setup();
+    const k = toBoard(s, me, "条規の構成員");
+    const d = toBoard(s, me, "燃え滾る闘志・フェザー", { attack: 0, keywords: ["drain"] });
+    s.players[me].leaderHp = 10;
+    const t = applyAction(s, { type: "attack", attacker: d.iid, target: "leader" });
+    expect(t.players[me].leaderHp).toBe(10);
+    expect(follower(t, k.iid)?.evolve).toBe("evolved");
   });
 
   it("威徳の至聖: リーダーの体力が最大なら回復しないので誘発しない", () => {
@@ -924,8 +973,7 @@ describe("第10弾", () => {
     expect(follower(t, e.iid)).toBeUndefined();
     expect(names(t, me)).toEqual(["亜教の偶像", FEATHER]);
     const c = board(t, me)[1]!;
-    expect(follower(t, c.iid)?.attack).toBe(5); // コピーは元のカード（場での強化は写さない）
-    expect(follower(t, c.iid)?.defense).toBe(4);
+    expect(follower(t, c.iid)).toMatchObject({ attack: 9, defense: 9 }); // コピーは場での強化も引き継ぐ
   });
 
   it("亜教の偶像: 相手のターンに相手のフォロワーが消滅しても、コピーは出ない", () => {

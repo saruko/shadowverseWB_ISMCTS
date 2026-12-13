@@ -3,7 +3,7 @@
 // applyAction は新しい状態を返す（引数の状態は変更しない）。
 
 import type { Card } from "../cards";
-import { enhanceCost, enhanceLevels } from "./keywords";
+import { enhanceLevels } from "./keywords";
 import { handCost, opponent } from "./state";
 import type { Action, AttackTarget, FollowerOnBoard, GameState, HandCard, PlayerIndex } from "./types";
 import { callEngine } from "./wasm";
@@ -46,15 +46,12 @@ export function resolveTurnEnd(prev: GameState): GameState {
   return (callEngine({ f: "resolveTurnEnd", state: prev }) as GameState | null) ?? prev;
 }
 
-/** カードを使うときのコスト（エンハンスが使える PP なら、エンハンスのコスト） */
+/** カードを使うときのコスト（エンハンスが使える PP なら、エンハンスのコスト。手札でのコスト変化の影響を受けない） */
 export function playCost(card: Card, pp: number, hand?: HandCard): number {
-  const cost = hand ? handCost(hand) : card.cost;
   // 【エンハンス】が複数あれば払える最も大きいもの（docs/rules.md 12章）
-  const levels = enhanceLevels(card.text);
-  const usable = levels.filter((e) => pp >= e && e > cost);
-  if (levels.length > 1) return usable.length > 0 ? Math.max(...usable) : cost;
-  const enhance = enhanceCost(card.text);
-  return enhance !== null && pp >= enhance && enhance > cost ? enhance : cost;
+  const usable = enhanceLevels(card.text).filter((e) => pp >= e);
+  if (usable.length > 0) return Math.max(...usable);
+  return hand ? handCost(hand) : card.cost;
 }
 
 /** フォロワー自身の状態による攻撃の可否（相手の場は見ない）。leader: リーダーにも / follower: フォロワーにだけ / none: できない */

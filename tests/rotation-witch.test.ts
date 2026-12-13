@@ -757,30 +757,20 @@ describe("第10弾", () => {
     expect(t.players[me].leaderHp).toBe(12);
   });
 
-  it("クレスト：ノインハウエルの尋問: 2つ持つと、それぞれが順に働き、（3）ではそれ自身だけが破壊される", () => {
+  it("クレスト：ノインハウエルの尋問: 持っているときにもう一度得ても重ならず、働いた順の続きから働く", () => {
     const { s, me, opp } = setup();
     const e = toBoard(s, opp, "キャラバンマンモス");
     s.players[me].leaderHp = 10;
-    s.players[me].ep = 0;
     let t = play(s, toHand(s, me, "ノインハウエルの尋問"));
-    // 1つ目が（1）を済ませた後に2つ目を持つ
+    // （1）を済ませた後にもう一度プレイする
     t = actEvidence(t, me);
     expect(follower(t, e.iid)?.defense).toBe(7);
     t = play(t, toHand(t, me, "ノインハウエルの尋問"));
-    expect(t.players[me].crests.length).toBe(2);
-    // 1つ目は（2）、2つ目は（1）
+    expect(t.players[me].crests.length).toBe(1);
+    // （2）だけが働く
     t = actEvidence(t, me);
     expect(t.players[me].leaderHp).toBe(12);
-    expect(follower(t, e.iid)?.defense).toBe(4);
-    // 1つ目は（3）で破壊（2つ目は残る）、2つ目は（2）
-    t = actEvidence(t, me);
-    expect(t.players[me].ep).toBe(1);
-    expect(t.players[me].leaderHp).toBe(14);
-    expect(t.players[me].crests.length).toBe(1);
-    // 2つ目が（3）で破壊
-    t = actEvidence(t, me);
-    expect(t.players[me].ep).toBe(2);
-    expect(t.players[me].crests.length).toBe(0);
+    expect(follower(t, e.iid)?.defense).toBe(7);
   });
 
   it("砕心の小使: 『神域の物証』を場に出す。アミュレットを【アクト】したとき+1/+1", () => {

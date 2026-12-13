@@ -24,6 +24,7 @@ import {
   buff,
   choose,
   copy,
+  exactCopy,
   costChange,
   countAtLeast,
   crest,
@@ -210,9 +211,9 @@ export const NIGHTMARE_ROT: Record<string, CardAbilities> = {
       onEvolve(choose(oppFollowers()), damage(slot(), 4)),
     ],
   },
-  // 消滅したあと、選んだときのカードと同名のカードを自分の場に出す
+  // 消滅したあと、消滅する直前の状態のコピーを自分の場に出す
   [id("『最強』の魅惑")]: {
-    abilities: [spell(choose(oppFollowers()), banish(slot()), copy(fromSlot(), 1, "board"))],
+    abilities: [spell(choose(oppFollowers()), banish(slot()), exactCopy(fromSlot(), 1, "board"))],
   },
   [id("渇命の破壊者")]: {
     abilities: [

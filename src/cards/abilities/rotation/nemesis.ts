@@ -21,6 +21,7 @@ import {
   buff,
   choose,
   copy,
+  exactCopy,
   costChange,
   costChangeTemp,
   count,
@@ -196,7 +197,7 @@ export const NEMESIS_ROT: Record<string, CardAbilities> = {
       fanfare(addToHand("デストロイアーティファクトβ")),
       onSuperEvolve(
         choose(handCards({ type: "follower", tribe: "アーティファクト", costMax: 5 })),
-        copy(fromSlot(), 1, "board"),
+        exactCopy(fromSlot(), 1, "board"),
       ),
     ],
   },

@@ -438,6 +438,15 @@ describe("第8弾", () => {
     expect(names(t, me)).toEqual(["太古の妖精・ルフレ", "フェアリー"]);
   });
 
+  it("太古の妖精・ルフレ: 進化の+2/+2でも働く（バフと合わせて自分のターンごとに1回）", () => {
+    const { s, me } = setup({ turn: 10 });
+    const l = toBoard(s, me, "太古の妖精・ルフレ");
+    let t = applyAction(s, { type: "evolve", iid: l.iid });
+    expect(names(t, me)).toEqual(["太古の妖精・ルフレ", "フェアリー"]);
+    t = play(t, toHand(t, me, "水鏡の信頼"));
+    expect(names(t, me)).toEqual(["太古の妖精・ルフレ", "フェアリー"]);
+  });
+
   it("情念の毒茨・リコリスと優しき読心者・ミツェル: 互いを出す（出したほうのファンファーレは働かない）", () => {
     const { s, me } = setup();
     let t = play(s, toHand(s, me, "情念の毒茨・リコリス"));
