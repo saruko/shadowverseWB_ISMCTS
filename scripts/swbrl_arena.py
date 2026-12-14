@@ -4,14 +4,17 @@
 自分のエンジンの観測で打つ。こちらの席は、同じ試合を自分のエンジンで並走させ（状態トラッカー）、その局面で
 `svwb serve` の think が選んだ 1 手を SWB-RL の操作に直して打つ。毎手、両方のエンジンの見えている情報
 （手札の中身・場・リーダーの体力・PP）を比べ、引いたカードの中身は SWB-RL に合わせ、食い違いは数える。
-場が食い違ったら（ルールの違い・乱数の結果の違い）、その試合は「同期外れ」として勝敗に数えない。
+場や手札が食い違ったら（乱数の結果・カードの実装の違い）、こちらの局面を SWB-RL の局面から作り直して続ける（mirror）。
+作り直すとカードに付いた能力・クレスト等は失われるので、こちらの AI は不正確な局面で考える（こちらに不利な向き）。
+こちらの手が SWB-RL で打てなければ、その手を封じて考え直す（block）。回数は試合ごとに resync・blocked に書く。
 
 使い方（SWB-RL は別の場所に clone し、リリースの active を展開しておく）:
   python -I scripts/swbrl_arena.py --swbrl C:/Users/goodt/dev/swb-rl --svwb rust/target/release/svwb.exe \
       --games 20 [--model seed_20260903] [--opts '{}'] [--start 0] [--out arena.jsonl]
 
-デッキは SWB-RL の国際大会のデッキ（data/decks/international_qr_*）。g 番目の試合は、デッキの組と席を
-g から決める（席と先後は試合番号の偶奇で入れ替わる）。チェックポイントは pickle の中身を
+デッキは SWB-RL の国際大会のデッキ（data/decks/international_qr_*）。こちらのカードデータに無いカード（第3弾）が
+3 枚以下のデッキだけを使い、無い分は同じデッキの 3 枚未満のカードを並びの順に 1 枚ずつ増やして埋める（usable_deck。
+両方の席が同じデッキを使うので、差し替えはどちらにも同じに効く）。g 番目の試合は、デッキの組と席を g から決める（席と先後は試合番号の偶奇で入れ替わる）。チェックポイントは pickle の中身を
 許可した型だけで読む（torch.load の weights_only=True）。
 """
 
@@ -20,6 +23,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import collections
+import dataclasses
 import json
 import subprocess
 import sys
@@ -128,18 +132,104 @@ def sync_hand(s, p, target, stats, strict=True):
         stats["drawFix"] += 1
 
 
-def compare(s, env, stats):
-    """見えている情報を比べる。場が違えば同期外れ、数値の違いは数える"""
+def new_iid(s):
+    s["nextIid"] += 1
+    return s["nextIid"] - 1
+
+
+def mirror(s, env):
+    """こちらの局面 s を、SWB-RL の局面（選択待ちでないとき）から作り直す。同じカードがあれば使い回す"""
+    st = env.core.state
+    s.update(phase="main", winner=None, active=st.active_player, turn=st.turn, pending=None, stack=[], queue=[], attack=None)
     for p in (0, 1):
+        o, t = s["players"][p], env.players[p]
+        o.update(leaderHp=t.health, leaderMaxHp=t.max_health, maxPp=t.max_mana, pp=t.mana, ep=t.evolution_points,
+                 sep=t.super_evolution_points, turnCount=t.turns_started, graveyard=t.shadows, combo=t.cards_played_this_turn,
+                 evolvedThisTurn=t.evolved_this_turn or t.super_evolved_this_turn)
+
+        def take(pool, cid):
+            i = next((i for i, c in enumerate(pool) if c["cardId"] == cid), None)
+            return None if i is None else pool.pop(i)
+
+        hand, board, deck = o["hand"], o["board"], o["deck"]
+        o["hand"], o["board"], o["deck"] = [], [], []
+        for h in t.hand:
+            cid = str(h.definition.card_id)
+            c = take(hand, cid)
+            if c is None:
+                c = {"iid": new_iid(s), "cardId": cid, "costMod": h.current_cost - h.definition.cost, "attackMod": 0,
+                     "defenseMod": 0, "boosts": h.spellboost_count, "x": None, "keywords": [], "fusedKinds": [],
+                     "fusedThisTurn": False, "revealed": False, "drawnBy": None}
+            o["hand"].append(c)
+        for d in t.deck:
+            cid = str(getattr(d, "definition", d).card_id)
+            o["deck"].append(take(deck, cid) or {"iid": new_iid(s), "cardId": cid})
+        for e in t.board:
+            cid = str(e.definition.card_id)
+            c = take(board, cid)
+            unit = hasattr(e, "attack")
+            if c is None:
+                c = {"iid": new_iid(s), "cardId": cid, "keywords": [], "tempKeywords": [], "granted": [], "order": s["nextOrder"]}
+                s["nextOrder"] += 1
+                if unit:
+                    c.update(kind="follower", tempAttack=0, cannotAttackUntil=None, x=None, usedOncePerTurn={},
+                             enteredTurn=st.turn if e.summoned_this_turn else st.turn - 1)
+                else:
+                    c.update(kind="amulet", countdown=e.countdown, sigils=e.earth_sigil_count or None, actedThisTurn=False)
+            if unit:
+                c["keywords"] = [k for k in KEYWORDS if e.has_keyword(k)]
+                c["tempKeywords"] = []
+                c.update(attack=e.attack, defense=e.health, maxDefense=e.max_health, tempAttack=0, maxAttacks=e.attacks_per_turn,
+                         attacksThisTurn=max(0, e.attacks_per_turn - e.attacks_remaining),
+                         evolve="superEvolved" if e.super_evolved else "evolved" if e.evolved else "none")
+            else:
+                c["countdown"] = e.countdown
+            o["board"].append(c)
+
+
+KEYWORDS = ("ward", "storm", "rush", "bane", "drain", "ambush", "intimidate", "barrier", "aura")
+
+
+def block(s, me, a, blocked):
+    """SWB-RL で打てない手 a を、このターンの間こちらのエンジンでも打てなくする。できなければ False"""
+    pl = s["players"][me]
+    if a["type"] == "attack":
+        c = next(c for c in pl["board"] if c["iid"] == a["attacker"])
+        c["attacksThisTurn"] = c["maxAttacks"]
+    elif a["type"] == "play":
+        c = next(c for c in pl["hand"] if c["iid"] == a["iid"])
+        c["costMod"] += 100
+        blocked.append(c["iid"])
+    elif a["type"] in ("evolve", "superEvolve"):
+        pl["evolvedThisTurn"] = True
+    elif a["type"] == "act":
+        next(c for c in pl["board"] if c["iid"] == a["iid"])["actedThisTurn"] = True
+    elif a["type"] == "extraPp":
+        pl["extraPpAvailable"] = False
+    else:
+        return False
+    return True
+
+
+def compare(s, env, stats):
+    """見えている情報を比べ、違いの数を数える。作り直しが要る（カードの並び・手番・進み具合が違う）なら True"""
+    st = env.core.state
+    off = s["phase"] != "main" or s.get("pending") is not None or s["active"] != st.active_player
+    for p in (0, 1):
+        off |= their_hand(env, p) != [c["cardId"] for c in s["players"][p]["hand"]]
         tb, ob = their_board(env, p), our_board(s, p)
         if [c for c, _, _ in tb] != [c for c, _, _ in ob]:
-            raise Desync(f"P{p} の場: SWB-RL {[c for c, _, _ in tb]} / 自分 {[c for c, _, _ in ob]}")
-        if tb != ob:
+            off = True
+        elif tb != ob:
             stats["statDiff"] += 1
+            off = True
         if env.players[p].health != s["players"][p]["leaderHp"]:
             stats["hpDiff"] += 1
+            off = True
         if env.players[p].mana != s["players"][p]["pp"]:
             stats["ppDiff"] += 1
+            off = True
+    return off
 
 
 def board_pos(s, iid):
@@ -210,6 +300,16 @@ def to_commands(env, s, me, a):
     raise Desync(f"直せない手 {t}")
 
 
+def usable_deck(deck, known):
+    """こちらに無いカードを埋めたデッキ。無いカードが 4 枚以上なら None"""
+    ids = [i for i in deck.card_ids if str(i) in known]
+    while len(ids) < len(deck.card_ids):
+        if len(deck.card_ids) - len([i for i in deck.card_ids if str(i) in known]) > 3:
+            return None
+        ids.append(next(i for i in ids if ids.count(i) < 3 and deck.card_ids.count(i) == ids.count(i)))
+    return dataclasses.replace(deck, card_ids=tuple(ids))
+
+
 def choices_for(env, s, me, a):
     """自分のエンジンの choose・mode・mulligan を、SWB-RL の選択肢の id の列に直す"""
     req = env.core.state.pending_choice
@@ -261,8 +361,8 @@ def from_command(env, s, cmd):
     raise Desync(f"直せない操作 {cmd}")
 
 
-def pending_to_ours(s, env, req, picked):
-    """SWB-RL で選び終えた選択肢の列を、自分のエンジンの選択待ちへの手に直す"""
+def pending_to_ours(s, req, picked, targets):
+    """SWB-RL で選び終えた選択肢の列を、自分のエンジンの選択待ちへの手に直す。targets は選んだ時点で直した対象の iid"""
     if req.continuation_id == "match_mulligan":
         mask = int(picked[0].option_id.split(":")[1])
         hand = s["players"][req.player_index]["hand"]
@@ -271,7 +371,17 @@ def pending_to_ours(s, env, req, picked):
     pend = s.get("pending")
     if pend and pend["kind"] == "mode":
         return {"type": "mode", "index": [o.option_id for o in req.options].index(picked[0].option_id)}
-    return {"type": "choose", "targets": [our_iid(s, env, o) for o in picked]}
+    return {"type": "choose", "targets": targets}
+
+
+def describe(s, env, me, a):
+    """同期外れの原因を調べるための、手と両方の手札・場"""
+    ours, theirs = s["players"][me], env.players[me]
+    cards = {c["iid"]: c["cardId"] for p in s["players"] for c in p["hand"] + p["board"]}
+    return (f"{a} カード {[cards.get(a.get(k)) for k in ('iid', 'attacker', 'target', 'host') if k in a]} "
+            f"PP {ours['pp']}/{theirs.mana} 手札 {[h.get('cost') for h in ours['hand']]}/"
+            f"{[getattr(h, 'cost', getattr(h, 'current_cost', None)) for h in theirs.hand]} "
+            f"場 {our_board(s, me)} 相手の場 {our_board(s, 1 - me)} 合法 {[str(c) for c in env._cached_legal_commands()][:12]}")
 
 
 def play_game(g, args, trainer, serve, decks, ours_seat):
@@ -297,60 +407,113 @@ def play_game(g, args, trainer, serve, decks, ours_seat):
              if st["first"] == first)
 
     def settle():
-        """手札の中身を揃え、どちらにも選択待ちが無ければ見えている情報を比べる"""
-        quiet = env.core.state.pending_choice is None and s.get("pending") is None
+        """手札の中身を揃え、見えている情報を比べ、食い違えばこちらの局面を作り直す（SWB-RL が選択待ちの間は待つ）"""
+        quiet = env.core.state.pending_choice is None
         for p in (0, 1):
-            sync_hand(s, p, their_hand(env, p), STATS, strict=quiet)
-        if quiet:
-            compare(s, env, STATS)
+            try:
+                sync_hand(s, p, their_hand(env, p), STATS, strict=quiet)
+            except Desync:
+                pass
+        if quiet and not env.terminated and compare(s, env, STATS):
+            mirror(s, env)
+            nonlocal resync
+            resync += 1
 
+    resync, blocked, n_blocked = 0, [], 0
     settle()
-    todo, after, picked, steps, our_ms = [], None, [], 0, 0.0
+    todo, after, picked, targets, steps, our_ms = [], None, [], [], 0, 0.0
     while not env.terminated and not env.truncated:
         pl = env.decision_player
         req = env.core.state.pending_choice
-        if pl == ours_seat:
+        # 対象が 1 つだけ等で、こちらのエンジンは自動で選び終えている選択（SWB-RL だけが選択待ち）
+        auto = req is not None and req.continuation_id != "match_mulligan" and s.get("pending") is None
+        if pl == ours_seat and auto and not todo:
+            legal = env._cached_legal_commands()
+            STATS["autoChoice" if len(legal) == 1 else "firstChoice"] += 1
+            info = env.step(env._encode_command(legal[0])).info
+            settle()
+        elif pl == ours_seat:
             if not todo:
                 t0 = time.perf_counter()
                 a = serve(cmd="think", state=s, topK=1)["chosen"]
                 our_ms += (time.perf_counter() - t0) * 1000
-                if a["type"] in ("choose", "mode", "mulligan"):
-                    todo = [Choose(pl, x) for x in choices_for(env, s, pl, a)]
-                else:
-                    cands = to_commands(env, s, pl, a)
-                    if not cands:
-                        raise Desync(f"自分の手 {a} が SWB-RL では打てない")
-                    STATS["modeGuess"] += len(cands) > 1
-                    todo = cands[:1]
                 after = serve(cmd="apply", state=s, action=a)["state"]
+                try:
+                    if a["type"] in ("choose", "mode", "mulligan"):
+                        todo = [Choose(pl, x) for x in choices_for(env, s, pl, a)]
+                    else:
+                        cands = to_commands(env, s, pl, a)
+                        if not cands:
+                            raise Desync(f"自分の手が SWB-RL では打てない {describe(s, env, pl, a)}")
+                        STATS["modeGuess"] += len(cands) > 1
+                        todo = cands[:1]
+                except Desync as e:
+                    n_blocked += 1
+                    if args.verbose:
+                        print(f"g{g} {e}", flush=True)
+                    if a["type"] in ("choose", "mode"):  # 選んだものが SWB-RL の選択肢に無い
+                        todo = list(env._cached_legal_commands()[:1])
+                    elif n_blocked < 200 and block(s, pl, a, blocked):
+                        continue
+                    else:
+                        raise
             cmd = todo.pop(0)
             idx = env._encode_command(cmd)
             if idx is None or not env.action_mask()[idx]:
-                raise Desync(f"SWB-RL が受け付けない操作 {cmd}")
+                if a["type"] not in ("choose", "mode"):
+                    raise Desync(f"SWB-RL が受け付けない操作 {cmd}")
+                # 複数を選ぶ途中で選択が終わった等。残りは SWB-RL の選択肢の先頭で埋める
+                STATS["firstChoice"] += 1
+                todo, idx = [], env._encode_command(env._cached_legal_commands()[0])
             info = env.step(idx).info
+            if todo and env.core.state.pending_choice is None:
+                todo = []
             if not todo:
                 s = after
+                if a["type"] == "endTurn":
+                    for c in s["players"][pl]["hand"]:
+                        c["costMod"] -= 100 * blocked.count(c["iid"])
+                    blocked = []
                 settle()
         else:
             idx = policy.action(env, pl, np.asarray(info["action_mask"], dtype=np.int8))
             cmd = env._decode_action(idx)
             if isinstance(cmd, Choose):
-                picked.append(next(o for o in req.options if o.option_id == cmd.option_id))
+                opt = next(o for o in req.options if o.option_id == cmd.option_id)
+                picked.append(opt)
+                # 選んだ後は対象が場を離れることがあるので、打つ前の局面で位置を直す
+                pend = s.get("pending")
+                if req.continuation_id != "match_mulligan" and not auto and not (pend and pend["kind"] == "mode"):
+                    try:
+                        targets.append(our_iid(s, env, opt))
+                    except Desync:
+                        STATS["oppSkip"] += 1
+            else:
+                # 打った後は攻撃したカードが場を離れることがあるので、打つ前に直す
+                try:
+                    a = from_command(env, s, cmd)
+                except (Desync, KeyError, IndexError):  # 融合等。SWB-RL で打った後に作り直す
+                    a = None
+                    STATS["oppSkip"] += 1
             info = env.step(idx).info
             if isinstance(cmd, Choose):
                 now = env.core.state.pending_choice
                 if now is not None and now.request_id == req.request_id:
                     continue  # 同じ選択の続き（複数の対象）
-                a = pending_to_ours(s, env, req, picked)
-                picked = []
-            else:
-                a = from_command(env, s, cmd)
-            s = serve(cmd="apply", state=s, action=a)["state"]
+                a = None if auto else pending_to_ours(s, req, picked, targets)
+                picked, targets = [], []
+            if a is not None:
+                try:
+                    s = serve(cmd="apply", state=s, action=a)["state"]
+                except RuntimeError as e:  # こちらでは打てない手。SWB-RL で打った後に作り直す
+                    STATS["oppSkip"] += 1
+                    if args.verbose:
+                        print(f"g{g} 相手の手 {e} {cmd}", flush=True)
             settle()
         steps += 1
     winner = env.winner
     return {"g": g, "decks": [d0.name, d1.name], "ours": ours_seat, "winner": winner, "turns": env.turn,
-            "steps": steps, "oursMs": round(our_ms), "score": 0.5 if winner is None else float(winner == ours_seat)}
+            "steps": steps, "resync": resync, "blocked": n_blocked, "oursMs": round(our_ms), "score": 0.5 if winner is None else float(winner == ours_seat)}
 
 
 STATS = collections.Counter()
@@ -364,6 +527,7 @@ def main() -> int:
     ap.add_argument("--opts", default="{}", help="こちらの探索 AI の設定（svwb serve --opts）")
     ap.add_argument("--games", type=int, default=20)
     ap.add_argument("--start", type=int, default=0)
+    ap.add_argument("--verbose", action="store_true", help="打てなかった手を書き出す")
     ap.add_argument("--max-steps", type=int, default=512)
     ap.add_argument("--out", default=None, help="1 試合 1 行の JSONL")
     args = ap.parse_args()
@@ -371,7 +535,10 @@ def main() -> int:
     trainer = load_swbrl(args.swbrl, args.model)
     from swb.rl import fixed_decks
     names = sorted(n for n in fixed_decks.fixed_training_deck_names() if n.startswith("international"))
-    decks = [fixed_decks.get_fixed_training_deck(n) for n in names]
+    cards = json.loads((Path(__file__).resolve().parents[1] / "data/cards.json").read_text(encoding="utf-8"))
+    known = {str(c["id"]) for c in cards}
+    decks = [d for d in (usable_deck(fixed_decks.get_fixed_training_deck(n), known) for n in names) if d]
+    print("デッキ", [d.name for d in decks], flush=True)
     serve = Serve(args.svwb, args.opts, 1)
     out = open(args.out, "a", encoding="utf-8") if args.out else None
     score, counted, desync = 0.0, 0, 0
