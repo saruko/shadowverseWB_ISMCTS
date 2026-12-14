@@ -20,6 +20,7 @@ use super::lethal::{
 use super::mulligan::{
     model_mulligan_swap, mulligan_action, sampled_mulligan, weighted_mulligan_swap,
 };
+use super::rollout::{self, RolloutOptions};
 use super::think::{Thought, ThoughtCandidate};
 use super::valuenet::{value_net_eval, ValuePhase};
 use super::{Agent, Rng};
@@ -114,6 +115,7 @@ pub struct SearchOptions {
     pub samples: usize,
     pub beam_width: usize,
     pub max_depth: usize,
+    /// 相手のターンを読み直す、最初の手の違う並びの数（0 なら読まずに、ターン末の点数だけで選ぶ）
     pub rescore_top: usize,
     pub lethal: bool,
     /// リーサル探索の途中の点数で、守護に止められている顔への打点にかける重み（`LethalOptions::ward_blocked`）
@@ -189,6 +191,8 @@ pub struct SearchOptions {
     pub draw_first: bool,
     /// 選んだ並びの、相手のターンを読んだ後の想像の局面を残す（SearchAgent::take_reads。TD 学習の自己対戦の --imagined 用。打つ手は変わらない）
     pub record_reads: bool,
+    /// 読み直した上位の並びを、軽い探索で最後まで打ち比べて選び直す（None なら使わない。think の表示には出ない）
+    pub rollout: Option<RolloutOptions>,
 }
 
 impl Default for SearchOptions {
@@ -253,6 +257,7 @@ impl Default for SearchOptions {
             resample_draws: false,
             draw_first: false,
             record_reads: false,
+            rollout: None,
         }
     }
 }
@@ -2137,7 +2142,7 @@ impl Agent for SearchAgent {
                 opts.keep_opp_public,
                 opts.infer_opp_deck.as_deref(),
             ));
-            for (k, sample) in plan_turn(&det, p, &env, rng, true) {
+            for (k, sample) in plan_turn(&det, p, &env, rng, opts.rescore_top > 0) {
                 match totals.iter_mut().find(|t| t.action == k) {
                     Some(t) => {
                         t.sum += sample.value;
@@ -2161,16 +2166,34 @@ impl Agent for SearchAgent {
             }
         }
         // 実際の局面で合法な手に限る。評価されたサンプルが少ない手は割り引く
+        let value_of = |t: &Total| t.sum / t.count as f64 - (opts.samples - t.count) as f64 * 0.5;
         let mut best: Option<&Total> = None;
         let mut best_value = f64::NEG_INFINITY;
         for t in &totals {
             if !legal.contains(&t.action) {
                 continue;
             }
-            let value = t.sum / t.count as f64 - (opts.samples - t.count) as f64 * 0.5;
+            let value = value_of(t);
             if value > best_value {
                 best_value = value;
                 best = Some(t);
+            }
+        }
+        if let Some(ro) = opts
+            .rollout
+            .filter(|ro| real.players[p].turn_count >= ro.from_turn && real.pending.is_none())
+        {
+            let mut ranked: Vec<&Total> = totals
+                .iter()
+                .filter(|t| legal.contains(&t.action))
+                .collect();
+            ranked.sort_by(|x, y| by_value_desc(value_of(x), value_of(y)));
+            let plans: Vec<_> = ranked
+                .iter()
+                .filter_map(|t| Some((t.root.clone(), t.plan.steps.last()?.1.clone())))
+                .collect();
+            if plans.len() == ranked.len() && plans.len() > 1 {
+                best = Some(ranked[rollout::pick(&plans, p, opts, &ro, rng)]);
             }
         }
         if let Some(best) = best {

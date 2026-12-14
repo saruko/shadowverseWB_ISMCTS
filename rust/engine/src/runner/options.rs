@@ -8,6 +8,7 @@ use crate::ai::aidata::{weights_from, AI_DATA_JSON};
 use crate::ai::determinize::{OppDeckPrior, PriorDeck};
 use crate::ai::entitynet::{EntityNet, ETBIN_MAGIC};
 use crate::ai::rhino::{rhino_pass_lethal, rhino_search_options, RHINO_POTENTIAL};
+use crate::ai::rollout::RolloutOptions;
 use crate::ai::search::{
     ExtraEval, MacroMctsOptions, MulliganMode, OpponentSearch, OwnNextSearch, ScoreTurnEnd,
     SearchOptions,
@@ -301,6 +302,32 @@ pub fn search_options(
                     }
                 }
             }
+            "rollout" => {
+                o.rollout = match v {
+                    Json::Null => None,
+                    Json::Obj(items) => {
+                        let mut ro = RolloutOptions::default();
+                        for (k, v) in items {
+                            let name = format!("rollout.{k}");
+                            match k.as_str() {
+                                "top" => ro.top = count(&name, v)?,
+                                "games" => ro.games = count(&name, v)?,
+                                "fromTurn" => ro.from_turn = count(&name, v)? as i32,
+                                "margin" => ro.margin = count(&name, v)?,
+                                "beamWidth" => ro.beam_width = count(&name, v)?,
+                                _ => return Err(format!("未知の設定の項目: \"{name}\"")),
+                            }
+                        }
+                        Some(ro)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "\"rollout\" は null かオブジェクト: {}",
+                            v.stringify()
+                        ))
+                    }
+                }
+            }
             "oppFuse" => o.opp_fuse = flag(k, v)?,
             "oppHandCommon" => o.opp_hand_common = flag(k, v)?,
             "reuseAgree" => o.reuse_agree = flag(k, v)?,
@@ -579,6 +606,13 @@ mod tests {
             .expect("hold");
         assert_eq!(w.hold[k], base.search_weights.hold[k] * 2.0);
         assert!(compare_options(r#"{"nope":1}"#).is_err());
+        assert!(o.rollout.is_none());
+        let ro = compare_options(r#"{"rollout":{"games":16,"fromTurn":6}}"#)
+            .unwrap()
+            .rollout
+            .unwrap();
+        assert_eq!((ro.top, ro.games, ro.from_turn), (3, 16, 6));
+        assert!(compare_options(r#"{"rollout":{"nope":1}}"#).is_err());
         assert_eq!(
             compare_options(r#"{"rescoreMix":0.25}"#)
                 .unwrap()

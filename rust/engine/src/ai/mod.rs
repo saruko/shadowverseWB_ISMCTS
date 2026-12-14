@@ -18,6 +18,7 @@ pub mod mulligan;
 pub mod registry;
 pub mod rhino;
 pub mod rhino_lethal;
+pub mod rollout;
 pub mod search;
 pub mod think;
 pub mod valuenet;
@@ -28,6 +29,7 @@ mod tests;
 use crate::state::{next_random, Action, GameState};
 
 /// AI の乱数（TypeScript 版の rngFrom と同じ mulberry32）
+#[derive(Clone)]
 pub struct Rng {
     pub state: u32,
 }

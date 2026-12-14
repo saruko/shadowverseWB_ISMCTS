@@ -1,6 +1,6 @@
 //! TD 学習の自己対戦（TypeScript 版 scripts/td-main.ts の selfplay。npm run td -- selfplay と同じ試合・同じ JSON Lines）。
 //!
-//!   svwb td selfplay --model m0.json --games 2000 [--start 0] [--eps 0.1] [--opp greedy|beam] [--iv 0] [--ivZone hand|board|both|drawn] [--ivRes 0] [--imagined 0] [--sampling classic|default] [--cmp 0] [--rollouts 8] [--rollSampling default|classic] [--board 1] [--check 0] [--decks <デッキ>,…] [--vs <デッキ>] [--oppModel <モデル>] --out d0.jsonl
+//!   svwb td selfplay --model m0.json --games 2000 [--start 0] [--eps 0.1] [--opp greedy|beam] [--iv 0] [--ivZone hand|board|both|drawn] [--ivRes 0] [--imagined 0] [--sampling classic|default] [--cmp 0] [--rollouts 8] [--rollSampling default|classic|light<幅>] [--board 1] [--check 0] [--decks <デッキ>,…] [--vs <デッキ>] [--oppModel <モデル>] --out d0.jsonl
 //!
 //! --sampling default なら探索 AI の既定の読み方（ビームは 1 回・幅 128、上位の手の読み直しで相手の手札を 12 通り引き直す）で打つ
 //! （既定の classic は今までの自己対戦と同じ、決定化 3 回・幅 32）。
@@ -29,7 +29,8 @@
 //! --cmp k なら、各試合で 1 つの自分のターンの最初（--iv と同じ選び方）から、探索が読んだ点数の高い順に最初の手の違う並びを k 個まで選び、
 //! 並びごとにターン末から最後まで --rollouts 回打った勝ち数を書き出す（"cmp" 付きの行。打ち比べ）。r 回目はどの並びも同じ乱数で
 //! 見えない情報を並べ直して打つので、手札や山札の運の大半が並びどうしで共通になり、並びの差だけが残る。最後まで打つのは相手のターンを
-//! 貪欲法で読む探索 AI（ビームは 1 回・幅 128。--rollSampling classic なら決定化 3 回・幅 32 の速い読み方）。
+//! 貪欲法で読む探索 AI（ビームは 1 回・幅 128。--rollSampling classic なら決定化 3 回・幅 32 の速い読み方、
+//! light8 なら探索の打ち比べ（SearchOptions.rollout）と同じ、相手のターンを読まない幅 8 の軽い読み方）。
 //! 候補ごとに "r"（r 回目に勝ったかの 0/1 の列）も書く。--iv とは一緒に使えない。docs/ai-notes.md「同じ局面からの手の比べ合いを学ぶ」
 //!
 //! --decks なら、比較用の 7 デッキの代わりに、並べたデッキ（デフォルトデッキの名前・キーか、デッキのテキストファイル。
@@ -69,6 +70,7 @@ use crate::ai::determinize::determinize;
 use crate::ai::entitynet::{encode_action_pointer, EntityNet};
 use crate::ai::eval::{evaluate_with, EvalWeights};
 use crate::ai::mulligan::default_deck_name_of;
+use crate::ai::rollout::{light_options, roll_to_end};
 use crate::ai::search::{MulliganMode, SearchAgent, SearchOptions};
 use crate::ai::valuenet::{ValueNet, ValuePhase};
 use crate::ai::{Agent, Rng};
@@ -740,22 +742,8 @@ struct Compare {
 fn rollout_wins(end: &GameState, p: PlayerIndex, roll: &Model, seed: u32) -> bool {
     let mut rng = Rng::new(seed);
     let d = determinize(end, p, &mut rng, false);
-    let mut state = apply_action(&d, &Action::EndTurn);
-    let mut agents = [
-        SearchAgent::new(roll.opts.clone()),
-        SearchAgent::new(roll.opts.clone()),
-    ];
-    let mut agent_rng = Rng::new(seed ^ 0x9e3779b9);
-    let mut n = 0;
-    while state.phase != Phase::Ended {
-        n += 1;
-        assert!(n <= 10001, "打ち比べのアクション数が上限を超えました");
-        let legal = legal_actions(&state);
-        let actor = acting_player(&state);
-        let action = agents[actor].choose_action(&state, &legal, &mut agent_rng);
-        state = apply_action(&state, &action);
-    }
-    state.winner == Some(p)
+    let start = apply_action(&d, &Action::EndTurn);
+    roll_to_end(start, &roll.opts, seed ^ 0x9e3779b9) == Some(p)
 }
 
 /// 打ち比べ（--cmp）: 局面 at（p の自分のターンの最初）から、探索の点数の高い順に最初の手の違う並びを k 個まで選び、
@@ -1135,16 +1123,26 @@ fn selfplay(args: &[(String, String)]) -> Result<(), String> {
         None => None,
         Some(path) => Some(Arc::new(EntityNet::load(path)?)),
     };
-    let roll_classic = match arg(args, "rollSampling").unwrap_or("default") {
-        "classic" => true,
-        "default" => false,
-        x => return Err(format!("--rollSampling は classic か default: {x}")),
+    let roll_sampling = arg(args, "rollSampling").unwrap_or("default");
+    let roll_light = match roll_sampling {
+        "classic" | "default" => None,
+        x => Some(
+            x.strip_prefix("light")
+                .and_then(|w| w.parse::<usize>().ok())
+                .ok_or(format!(
+                    "--rollSampling は classic か default か light<幅>: {x}"
+                ))?,
+        ),
     };
     let cmp = if cmp_k > 0.0 {
+        let mut roll = model_options(net, false, roll_sampling == "classic")?;
+        if let Some(width) = roll_light {
+            roll.opts = light_options(&roll.opts, width);
+        }
         Some(Compare {
             k: cmp_k as usize,
             rollouts: rollouts as usize,
-            roll: model_options(net, false, roll_classic)?,
+            roll,
         })
     } else {
         None

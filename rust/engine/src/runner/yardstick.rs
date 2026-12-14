@@ -125,6 +125,7 @@ pub fn reference_options() -> SearchOptions {
         resample_draws: false,
         draw_first: false,
         record_reads: false,
+        rollout: None,
     }
 }
 
@@ -211,6 +212,7 @@ pub fn strong_reference_options() -> SearchOptions {
         resample_draws: false,
         draw_first: false,
         record_reads: false,
+        rollout: None,
     }
 }
 

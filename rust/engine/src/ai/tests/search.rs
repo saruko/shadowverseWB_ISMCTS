@@ -1,6 +1,7 @@
 //! 探索 AI（tests/ai.test.ts の「探索 AI」「turn1ExtraPp」）
 
 use super::*;
+use crate::ai::rollout::RolloutOptions;
 use crate::ai::search::{simulate_opponent_turn, SearchAgent, SearchOptions};
 use crate::sim::play_match;
 
@@ -233,4 +234,45 @@ fn record_reads_does_not_change_moves() {
         state = apply(&state, &a);
     }
     assert!(seen > 0);
+}
+
+#[test]
+fn rollout_picks_legal_moves_and_respects_settings() {
+    // 打ち比べ（rollout）: 始めのターンより前と、届かない margin では手を変えず、使うターンでも合法な手だけを選び、同じ乱数なら同じ手になる
+    let with = |from_turn, margin| {
+        SearchAgent::new(SearchOptions {
+            rollout: Some(RolloutOptions {
+                top: 3,
+                games: 2,
+                from_turn,
+                margin,
+                beam_width: 2,
+            }),
+            ..SearchOptions::default()
+        })
+    };
+    let mut plain = SearchAgent::new(SearchOptions::default());
+    let mut late = with(99, 1);
+    fresh();
+    let mut state = new_game(deck_at(0), deck_at(1), 11);
+    let mut rng = Rng::new(5);
+    let (mut turn, mut used) = (-1, 0);
+    while state.phase != Phase::Ended && state.turn <= 10 {
+        let legal = legal_actions(&state);
+        let p = acting_player(&state);
+        let (mut r1, mut r2) = (rng.clone(), rng.clone());
+        let a = plain.choose_action(&state, &legal, &mut rng);
+        assert_eq!(a, late.choose_action(&state, &legal, &mut r1));
+        if state.turn != turn && state.players[p].turn_count >= 4 {
+            turn = state.turn;
+            // どの並びも 2 回しか打たないので、3 勝の差は付かない
+            assert_eq!(a, with(1, 3).choose_action(&state, &legal, &mut r2.clone()));
+            let x = with(1, 1).choose_action(&state, &legal, &mut r2.clone());
+            assert!(legal.contains(&x));
+            assert_eq!(x, with(1, 1).choose_action(&state, &legal, &mut r2));
+            used += 1;
+        }
+        state = apply(&state, &a);
+    }
+    assert!(used > 0);
 }
