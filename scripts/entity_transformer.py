@@ -69,7 +69,14 @@ ACTION_SUPER_EVOLVE = 4
 ACTION_ACT = 5
 ACTION_FUSE = 6
 ACTION_EXTRA_PP = 7
-NUM_ACTION_TYPES = 8
+# 選択待ちの手（2026-12-17。entitynet.rs の encode_action_pointer と同じ番号）: Choose は 8、Mode は 9〜12（0〜3 番目以降）
+ACTION_CHOOSE = 8
+ACTION_MODE = 9
+NUM_ACTION_TYPES = 13
+
+# 局面の種類（td_train_gpu.py の PHASE_OF の続き）: ターンの途中の手の局面（自己対戦の --policy 2 の "pol"）。
+# Policy だけを学び、勝敗の学習・TD の鎖・確かめ用の損失には入れない
+PHASE_POLICY_ONLY = 3
 
 # 動的エンティティ特徴の次元（rust/engine/src/ai/entitynet.rs と同じ並び）:
 # [is_follower, atk/5, def/5, dmg/5, evolved, super_evolved, boost/5, countdown/3, sigils/3,
@@ -86,7 +93,9 @@ CARD_STATIC_DIM = 14
 
 MAX_TOKENS = 32  # [0]: Global, [1..31]: エンティティトークン（手札・場・クレスト・公開手札）
 NUM_SUMMARY_TOKENS = 3  # 17ゾーンサマリー（myDeck, myGrave, oppGrave）
-MAX_POLICY_ACTIONS = 32  # 1 局面あたりの最大候補合法手数（Pointer Policy 学習用）
+# 1 局面あたりの最大候補合法手数（Pointer Policy 学習用。選んだ手がこれより後ろの局面は Policy を学ばない）。
+# ターンの途中は場が広いと 32 を超えるので 64 にした（2026-12-17）
+MAX_POLICY_ACTIONS = 64
 MAX_BELIEF_CARDS = 12    # 相手手札の最大ユニークカード数（Opponent Belief 補助タスク用）
 
 KW_INDEX = {
@@ -419,6 +428,7 @@ def save_etbin(
         "c": float(net.c.item()),
         "has_policy": bool(include_policy),
         "policy_d_head": int(net.policy_head.d_head),
+        "n_action_types": int(net.policy_head.type_emb.num_embeddings),
         "baseWeights": base_weights or {},
     }
     meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
@@ -469,7 +479,7 @@ def save_etbin(
     if include_policy:
         ph = net.policy_head
         chunks.extend([
-            dump(ph.type_emb.weight),         # [NUM_ACTION_TYPES, d]
+            dump(ph.type_emb.weight),         # [n_action_types, d]
             dump(ph.q_proj.weight),           # [d_head, d]
             dump(ph.q_proj.bias),             # [d_head]
             dump(ph.k_proj.weight),           # [d_head, d]
@@ -741,10 +751,12 @@ def load_entity_data(
                 winner = int(r["winner"])
                 base_w = iv_weight if iv is not None else 1.0
 
+                # "pol"（自己対戦の --policy 2）: ターンの途中の手の局面。席ごとに "samples" の後ろに並べる
+                pol_seqs = r.get("pol") or [[], []]
                 for p, seq in enumerate(r["samples"]):
                     prev = -1
-                    for x in seq:
-                        ph = int(x["ph"])
+                    for x, pol_only in [(x, False) for x in seq] + [(x, True) for x in pol_seqs[p]]:
+                        ph = PHASE_POLICY_ONLY if pol_only else int(x["ph"])
                         if ph == 2 and (imagined_weight == 0.0 or prev < 0):
                             continue
                         i_sample = len(s_list)
@@ -915,7 +927,10 @@ def load_entity_data(
                         oh_ids_list.append(oh_arr)
                         if "ze" in x:
                             checks.append((i_sample, float(x["ze"]), x.get("zp") if p_tgt >= 0 else None))
-                        if ph == 2:
+                        if pol_only:
+                            anchor_list.append(-1)
+                            weight_list.append(0.0)
+                        elif ph == 2:
                             anchor_list.append(prev)
                             weight_list.append(base_w * imagined_weight)
                         else:
@@ -1027,6 +1042,37 @@ def predict_all_entity(
     return out
 
 
+@torch.no_grad()
+def policy_holdout(
+    model: nn.Module,
+    d: EntityDataset,
+    device: torch.device,
+    batcher: EntityBatcher,
+    batch_size: int = 2048,
+) -> tuple[float, float, int]:
+    """確かめ用の試合の、Policy の教師がある局面（ランダムに打った局面は除く）での交差エントロピー・1 位の一致率・局面の数"""
+    model.eval()
+    idx = np.nonzero((d.holdout == 1) & (d.explored == 0) & (d.pol_target >= 0))[0]
+    loss_sum = 0.0
+    correct = 0
+    for start in range(0, len(idx), batch_size):
+        ids = idx[start : start + batch_size]
+        cid, zid, dyn, msk, sc, _, _ = batcher.take(ids)
+        s_idx, s_w, s_off, s_msk = gather_summary_batch(d, ids, device)
+        s_vecs = model.compute_summary_vecs(s_idx, s_w, s_off, len(ids))
+        h = model.encode_tokens(cid, zid, dyn, msk, sc, s_vecs, s_msk)
+        pt = torch.from_numpy(d.pol_type[ids]).to(device, dtype=torch.long)
+        ps = torch.from_numpy(d.pol_src[ids]).to(device, dtype=torch.long)
+        pd = torch.from_numpy(d.pol_dst[ids]).to(device, dtype=torch.long)
+        pm = torch.from_numpy(d.pol_mask[ids]).to(device, dtype=torch.bool)
+        tgt = torch.from_numpy(d.pol_target[ids]).to(device, dtype=torch.long)
+        logits = model.policy_head(h, pt, ps, pd).float().masked_fill(~pm, -1e4)
+        loss_sum += float(F.cross_entropy(logits, tgt, reduction="sum").item())
+        correct += int((logits.argmax(dim=-1) == tgt).sum().item())
+    n = len(idx)
+    return (loss_sum / n, correct / n, n) if n > 0 else (0.0, 0.0, 0)
+
+
 def run_self_test(device: torch.device) -> int:
     """EntityTransformerNet ＋ PointerPolicyHead の形状・勾配・推論スループットを検証する。"""
     torch.manual_seed(0)
@@ -1113,6 +1159,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--policy-weight", type=float, default=0.5, help="Pointer Policy 損失の重み（--policy 1 データがあるとき有効）")
     p.add_argument("--belief-weight", type=float, default=0.3, help="Opponent Belief 補助損失の重み（--belief 1 データがあるとき有効）")
     p.add_argument("--holdout", type=float, default=0.1)
+    p.add_argument(
+        "--best-on",
+        choices=["value", "policy"],
+        default="value",
+        help="残すエポックの選び方: value は確かめ用の勝敗の交差エントロピー、policy は確かめ用の Policy の交差エントロピー（Policy だけで打つモデル用）",
+    )
     p.add_argument("--max-games", type=int, default=0, help="検証用に読み込む試合数の上限（0 = 全件）")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
@@ -1204,6 +1256,7 @@ def main() -> int:
 
     optimizer = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.l2)
     train_idx = np.nonzero((d.holdout == 0) & (d.explored == 0))[0]
+    n_train_val = int((d.phase[train_idx] != PHASE_POLICY_ONLY).sum())
     steps_per_epoch = max(1, (len(train_idx) + args.batch - 1) // args.batch)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=steps_per_epoch * args.epochs, eta_min=0.0
@@ -1216,7 +1269,10 @@ def main() -> int:
     # エポック末の予測と TD 目標は、そのまま次のエポックの目標に使う（重みが同じなので作り直さない）
     targets = lambda_returns(d, v0, args.lam)
     report("学習前", d, v0, targets)
-    best_loss = holdout_loss(d, v0, {0, 2})
+    by_policy = args.best_on == "policy"
+    if by_policy and d.n_policy_samples == 0:
+        raise ValueError("--best-on policy には Policy の教師のある記録（td selfplay --policy 1 か 2）が要ります")
+    best_loss = policy_holdout(net, d, device, batcher)[0] if by_policy else holdout_loss(d, v0, {0, 2})
     best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
     best_epoch = 0
 
@@ -1247,7 +1303,15 @@ def main() -> int:
                 full_msk = torch.cat([msk, s_msk], dim=1)
                 logits = net.value_from_hidden(h, full_msk, s)
                 bce = F.binary_cross_entropy_with_logits(logits, tgt, reduction="none")
-                loss = (w * bce).mean()
+                # Policy だけを学ぶ局面（重み 0）は勝敗の損失の平均に数えない（混ぜても勝敗の勾配の大きさが変わらないよう）
+                is_val = d.phase[ids] != PHASE_POLICY_ONLY
+                n_val = int(is_val.sum())
+                if n_val == len(ids):
+                    loss = (w * bce).mean()
+                    bce_val = bce
+                else:
+                    loss = (w * bce).sum() / max(1, n_val)
+                    bce_val = bce[torch.from_numpy(is_val).to(device)]
 
                 if use_policy:
                     pt_np = d.pol_target[ids]
@@ -1294,7 +1358,7 @@ def main() -> int:
             scheduler.step()
             with torch.no_grad():
                 net.a.clamp_(min=0.005)
-            loss_sum_t += bce.detach().sum(dtype=torch.float64)
+            loss_sum_t += bce_val.detach().sum(dtype=torch.float64)
 
         v_ep = predict_all_entity(net, d, device, use_amp=False, batcher=batcher)
         targets = lambda_returns(d, v_ep, args.lam)
@@ -1310,20 +1374,27 @@ def main() -> int:
         )
         bel_str = f"、Belief損失 {bel_loss_sum / bel_count:.3f}" if bel_count > 0 else ""
         report(
-            f"エポック {epoch + 1}（学習TD {loss_sum_t.item() / max(1, len(train_idx)):.4f}{pol_str}{bel_str}、"
+            f"エポック {epoch + 1}（学習TD {loss_sum_t.item() / max(1, n_train_val):.4f}{pol_str}{bel_str}、"
             f"a {net.a.item():.4f}、c {net.c.item():.3f}、lr {cur_lr:.2e}、{ep_sec:.1f}s）",
             d,
             v_ep,
             targets,
         )
-        hl = holdout_loss(d, v_ep, {0, 2})
+        if by_policy:
+            hl, top1, n_hold = policy_holdout(net, d, device, batcher)
+            print(f"  確かめ用の Policy({n_hold}) 交差エントロピー {hl:.4f} 1 位の一致 {100.0 * top1:.1f}%", flush=True)
+        else:
+            hl = holdout_loss(d, v_ep, {0, 2})
         if hl < best_loss:
             best_loss = hl
             best_epoch = epoch + 1
             best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
 
     net.load_state_dict(best_state)
-    print(f"最良エポック: {best_epoch}（holdout 交差エントロピー {best_loss:.4f}）", flush=True)
+    print(
+        f"最良エポック: {best_epoch}（holdout {'Policy の' if by_policy else ''}交差エントロピー {best_loss:.4f}）",
+        flush=True,
+    )
 
     if args.out:
         out_dir = os.path.dirname(os.path.abspath(args.out))

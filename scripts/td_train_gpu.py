@@ -727,7 +727,8 @@ def report(label: str, d: Dataset, v: np.ndarray, targets: np.ndarray) -> None:
         if ph >= 0:
             mask = base_mask & (d.phase == ph)
         else:
-            mask = base_mask & (d.phase != 2)
+            # end と after だけ（想像の局面の 2 と、entity_transformer.py の Policy だけを学ぶ局面の 3 は入れない）
+            mask = base_mask & (d.phase < 2)
         n = int(mask.sum())
         if ph == 2 and n == 0:
             continue

@@ -30,7 +30,12 @@ const ENTITY_DYN_DIM: usize = 31;
 /// meta に dyn_dim の無い（2026-12-11 より前の）モデルの特徴の数
 const LEGACY_DYN_DIM: usize = 20;
 const MAX_TOKENS: usize = 35;
-const NUM_ACTION_TYPES: usize = 8;
+/// Policy の行動の種類の数（0〜7 はメインフェーズの手、8 は選択待ちの Choose、9〜12 は Mode の 0〜3 番目以降。2026-12-17）
+const NUM_ACTION_TYPES: usize = 13;
+/// meta に n_action_types の無い（2026-12-17 より前の）モデルの行動の種類の数。選択待ちの手は採点できない
+const LEGACY_ACTION_TYPES: usize = 8;
+const ACTION_CHOOSE: u8 = 8;
+const ACTION_MODE: u8 = 9;
 
 #[derive(serde::Deserialize)]
 struct EtBinMeta {
@@ -53,10 +58,17 @@ struct EtBinMeta {
     /// トークンの数値の特徴の数（無ければ LEGACY_DYN_DIM）
     #[serde(default = "legacy_dyn_dim")]
     dyn_dim: usize,
+    /// Policy の行動の種類の数（無ければ LEGACY_ACTION_TYPES）
+    #[serde(default = "legacy_action_types")]
+    n_action_types: usize,
 }
 
 fn legacy_dyn_dim() -> usize {
     LEGACY_DYN_DIM
+}
+
+fn legacy_action_types() -> usize {
+    LEGACY_ACTION_TYPES
 }
 
 struct EncoderLayer {
@@ -76,7 +88,8 @@ struct EncoderLayer {
 
 struct PolicyWeights {
     d_head: usize,
-    type_emb: Vec<f32>, // [NUM_ACTION_TYPES, d]
+    n_types: usize,
+    type_emb: Vec<f32>, // [n_types, d]
     q_w: Vec<f32>,      // [d_head, d]
     q_b: Vec<f32>,      // [d_head]
     k_w: Vec<f32>,      // [d_head, d]
@@ -253,6 +266,12 @@ impl EntityNet {
         if !(LEGACY_DYN_DIM..=ENTITY_DYN_DIM).contains(&meta.dyn_dim) {
             return Err(format!("ETBIN の dyn_dim が不正です: {}", meta.dyn_dim));
         }
+        if !(LEGACY_ACTION_TYPES..=NUM_ACTION_TYPES).contains(&meta.n_action_types) {
+            return Err(format!(
+                "ETBIN の n_action_types が不正です: {}",
+                meta.n_action_types
+            ));
+        }
 
         let mut scalar_slot = [None; SCALARS.len()];
         let mut j = 0;
@@ -307,7 +326,8 @@ impl EntityNet {
             let dh = meta.policy_d_head;
             Some(PolicyWeights {
                 d_head: dh,
-                type_emb: read_vec(&mut cur, NUM_ACTION_TYPES * d, dtype)?,
+                n_types: meta.n_action_types,
+                type_emb: read_vec(&mut cur, meta.n_action_types * d, dtype)?,
                 q_w: read_vec(&mut cur, dh * d, dtype)?,
                 q_b: read_vec(&mut cur, dh, dtype)?,
                 k_w: read_vec(&mut cur, dh * d, dtype)?,
@@ -782,7 +802,15 @@ impl EntityNet {
         })
     }
 
-    /// Pointer Policy Head で候補行動列のロジットを一括採点する（has_policy() == false なら None）
+    /// Policy がこの手を採点できるか（マリガンは採点しない。選択待ちの Choose・Mode は 2026-12-17 より後のモデルだけ）
+    pub fn can_score(&self, s: &GameState, p: PlayerIndex, a: &Action) -> bool {
+        match (&self.policy, encode_action_pointer(s, p, a)) {
+            (Some(pw), Some((atype, _, _))) => (atype as usize) < pw.n_types,
+            _ => false,
+        }
+    }
+
+    /// Pointer Policy Head で候補行動列のロジットを一括採点する（has_policy() == false なら None。採点できない手は 0）
     pub fn score_actions(
         &self,
         s: &GameState,
@@ -804,7 +832,9 @@ impl EntityNet {
 
             let mut out = Vec::with_capacity(actions.len());
             for a in actions {
-                let Some((atype, src_u8, dst_u8)) = encode_action_pointer(s, p, a) else {
+                let Some((atype, src_u8, dst_u8)) =
+                    encode_action_pointer(s, p, a).filter(|t| (t.0 as usize) < pw.n_types)
+                else {
                     out.push(0.0);
                     continue;
                 };
@@ -841,8 +871,10 @@ impl EntityNet {
     }
 }
 
-/// 任意のメインフェーズ行動を EntityNet のトークン添字 `(action_type, src_token, dst_token)` へ写像する。
+/// 任意のメインフェーズ行動と選択待ちの手を EntityNet のトークン添字 `(action_type, src_token, dst_token)` へ写像する。
 /// トークン順は `encode_forward` と完全一致（0: Global, 1..: 自分場, 相手場, 自分手札）。
+/// 選択待ちの Choose は、選んだカードの 1 枚目と 2 枚目のトークン（場・手札に無いカードと 3 枚目以降は区別しない）。
+/// Mode は選択肢の番号ごとに別の種類（3 番目以降は同じ種類）。
 pub fn encode_action_pointer(s: &GameState, p: PlayerIndex, a: &Action) -> Option<(u8, u8, u8)> {
     let me = &s.players[p];
     let opp = &s.players[opponent(p)];
@@ -875,6 +907,13 @@ pub fn encode_action_pointer(s: &GameState, p: PlayerIndex, a: &Action) -> Optio
             .position(|c| c.iid == iid)
             .map_or(0, |i| clamp_tok(hand_off + i))
     };
+    // 選択待ちの候補は場（自分・相手）か手札のカード。どこにも無ければ Global（0）
+    let find_any = |iid: Iid| -> u8 {
+        [find_my_board(iid), find_opp_board(iid), find_hand(iid)]
+            .into_iter()
+            .find(|&t| t != 0)
+            .unwrap_or(0)
+    };
 
     match a {
         Action::EndTurn => Some((0, 0, 0)),
@@ -893,6 +932,12 @@ pub fn encode_action_pointer(s: &GameState, p: PlayerIndex, a: &Action) -> Optio
             materials.first().map_or(0, |&m| find_hand(m)),
         )),
         Action::ExtraPp => Some((7, 0, 0)),
-        Action::Mulligan { .. } | Action::Choose(_) | Action::Mode(_) => None,
+        Action::Choose(iids) => Some((
+            ACTION_CHOOSE,
+            iids.first().map_or(0, |&i| find_any(i)),
+            iids.get(1).map_or(0, |&i| find_any(i)),
+        )),
+        Action::Mode(k) => Some((ACTION_MODE + (*k).min(3) as u8, 0, 0)),
+        Action::Mulligan { .. } => None,
     }
 }

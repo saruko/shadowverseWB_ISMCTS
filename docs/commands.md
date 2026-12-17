@@ -223,7 +223,7 @@ npm run svwb -- meta …                                  # npm run meta と同�
 npm run svwb -- mulligan-compare [--games 50] [--start 0] [--seed 1] [--a '{"mulligan":"sample"}'] [--b '{}'] [--opp '{}'] [--decks <デッキ>,…]
 npm run svwb -- td selfplay --model m.json --out d.jsonl [--games 100] [--start 0] [--eps 0.1] [--opp greedy|beam]
                 [--sampling classic|default] [--iv 0] [--ivZone hand|board|both|drawn] [--cmp 0] [--rollouts 8] [--board 1] [--check 0]
-                [--decks <デッキ>,…] [--vs <デッキ>] [--etCheck <etbin>]
+                [--decks <デッキ>,…] [--vs <デッキ>] [--policy 0|1|2] [--etCheck <etbin>]
 npm run svwb -- mine --games N --out 結果.jsonl [--start 0] [--decks <デッキ>,…] [--shallow '<設定>'] [--deep '<設定>']
 npm run svwb -- lethal-bench collect --games N --out 問題.jsonl [--start 0] [--decks <デッキ>,…] [--play '<設定>'] [--states 200000]
 npm run svwb -- lethal-bench solve --in 問題.jsonl [--opts '<設定>'] [--fail 解けなかった問題.jsonl]
@@ -234,6 +234,9 @@ npm run svwb -- lethal-bench solve --in 問題.jsonl [--opts '<設定>'] [--fail
   `--decks` で、比較用の 7 デッキの代わりに並べたデッキ（デフォルトデッキの名前かデッキのテキストファイル）の全組を回す（例: `rust/engine/td-pool/royal-counter/*.txt`）。
   `--ivZone drawn` は、カードを引いた瞬間に手札から抜いて最後まで打つ介入（`td ivcheck` で「（引いたとき）」の行。デッキに 1 枚入れる価値に近い）。
   `--vs <デッキ>` で、どの試合も片方をそのデッキにし、もう片方（挑戦する側）だけ並べたデッキを回して、介入も挑戦する側だけにする（特定の相手との試合でのカードの価値を測る用）。
+  `--policy 1` で、各自分のターンの最初の局面に合法手と選んだ手（Policy の教師）を書く。`--policy 2`（2026-12-17）なら、ターンの途中の手
+  （対象選び・モード選択も）も、試合の行の `"pol"` に Policy だけを学ぶ局面として書く（`"samples"` は `--policy 1` と同じ）。
+  学んだ Policy だけで打つ設定は `{"leafValueNet":"<.etbin>","policyOnly":true}`（探索しない。`"lethal":false` でリーサル探索も外す）。
   `--etCheck <.etbin>`（2026-12-12）で、各局面に Entity Transformer の推論の補正の値（`"ze"`）と Policy のロジット（`"zp"`）も書く。
   `python -m unittest scripts/test_entity_parity.py`（リポジトリの直下で。torch とビルドした svwb が要る。svwb の場所は `SVWB_BIN`）が、
   学習側（`scripts/entity_transformer.py`）が記録から作る特徴量で同じ値になるかを確かめる。Entity Transformer の特徴量を変えたら流す

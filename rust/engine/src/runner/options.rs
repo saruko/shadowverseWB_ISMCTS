@@ -473,6 +473,7 @@ pub fn search_options(
                 }
                 o.policy_prior_mix = x;
             }
+            "policyOnly" => o.policy_only = flag(k, v)?,
             "weights" => {
                 o.weights = match v {
                     Json::Obj(_) => Some(Arc::new(weights_from(match v.to_value() {
@@ -500,6 +501,11 @@ pub fn search_options(
             }
             _ => return Err(format!("未知の設定の項目: \"{k}\"")),
         }
+    }
+    if o.policy_only && o.policy_prior.is_none() {
+        return Err(
+            "\"policyOnly\" には、Policy 付きの .etbin を \"leafValueNet\" で渡します".into(),
+        );
     }
     Ok(o)
 }

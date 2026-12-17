@@ -60,6 +60,11 @@
 //! --etCheck <.etbin> なら、各局面に Entity Transformer の補正の値（"ze"）と、Policy を書く局面にはその候補の手のロジット
 //! （"zp"、"p" の "a" と同じ並び）も書く。scripts/test_entity_parity.py が、学習側（scripts/entity_transformer.py）が記録から作る
 //! 特徴量で同じ値になるかを確かめる（特徴量を足したり並びを変えたりしたとき用）。
+//!
+//! --policy 1 なら、各自分のターンの最初の局面に、合法手と選んだ手を Policy の指し先の形で書く（"p": {"a": [[種類, 元, 先], …], "c": 選んだ添字}。
+//! ランダムに打った局面には書かない）。--policy 2 なら、それに加えてターンの途中の手（自分のターン中の選択待ちも。打てる手が 1 つの局面は除く）も、
+//! Policy だけを学ぶ局面として試合の行の "pol"（"samples" と同じ形で席ごとの列）に書く。"samples" は --policy 1 と同じ。
+//! 探索の選ぶ手をすべて真似る方策を学ぶ用（docs/ai-notes.md「Policy だけで打つ」）。
 
 use super::deck_compare::read_deck;
 use super::options::model_eval;
@@ -133,6 +138,8 @@ struct Model {
     imagined: usize,
     /// ターン開始時の合法手と選択行動を Pointer 形式で書き出す（--policy）
     policy: bool,
+    /// ターンの途中の手（選択待ちも）の合法手と選択行動も、Policy だけを学ぶ局面として "pol" に書き出す（--policy 2）
+    policy_all: bool,
     /// 相手の実際の手札の vocab 添字を補助タスク（Opponent Belief）用に書き出す（--belief）
     belief: bool,
     /// 局面に Entity Transformer の補正の値（"ze"）と、Policy の候補の手のロジット（"zp"）も書く（--etCheck <.etbin>）。
@@ -183,6 +190,7 @@ fn model_options(net: Arc<ValueNet>, opp_beam: bool, classic: bool) -> Result<Mo
         check: false,
         imagined: 0,
         policy: false,
+        policy_all: false,
         belief: false,
         et_check: None,
         frozen: None,
@@ -540,6 +548,8 @@ struct Played {
     state: GameState,
     samples: [String; 2],
     counts: [usize; 2],
+    /// ターンの途中の手の局面（--policy 2 のときだけ Some。"pol"）
+    pol: Option<[String; 2]>,
     explored: usize,
     /// 介入する局面と、そのときの p の局面の数（その局面の添字）
     branch: Option<(GameState, usize)>,
@@ -580,6 +590,7 @@ fn play_out(
     let mut seen = [-1, -1];
     let mut samples = [String::new(), String::new()];
     let mut counts = [0usize; 2];
+    let mut pol = [String::new(), String::new()];
     let mut explored = 0;
     let mut branch = None;
     let mut drawn: Vec<Iid> = Vec::new();
@@ -660,7 +671,7 @@ fn play_out(
             None => agents[actor].choose_action(&state, &legal, &mut agent_rng),
         };
         if is_turn_start {
-            let pol = if m.policy && !was_explored {
+            let info = if m.policy && !was_explored {
                 Some((legal.as_slice(), &action))
             } else {
                 None
@@ -671,7 +682,27 @@ fn play_out(
                 &state,
                 ValuePhase::After,
                 was_explored,
-                pol,
+                info,
+            );
+        } else if m.policy_all
+            && frozen != Some(actor)
+            && state.phase == Phase::Main
+            && state.active == actor
+            && legal.len() > 1
+        {
+            // ターンの途中の手（選択待ちも）。勝敗を学ぶ局面の列（"samples"）は変えず、別の列に書く
+            if !pol[actor].is_empty() {
+                pol[actor].push(',');
+            }
+            write_sample(
+                &mut pol[actor],
+                m,
+                &state,
+                actor,
+                ValuePhase::After,
+                false,
+                m.board,
+                Some((legal.as_slice(), &action)),
             );
         }
         if matches!(action, Action::EndTurn)
@@ -707,6 +738,7 @@ fn play_out(
         state,
         samples,
         counts,
+        pol: m.policy_all.then_some(pol),
         explored,
         branch,
         drawn,
@@ -720,14 +752,18 @@ fn record_line(g: u32, names: &[String; 2], r: &Played, iv: Option<String>) -> S
         .winner
         .unwrap_or_else(|| panic!("試合 {g} に勝者がいません"));
     format!(
-        "{{\"g\":{g},\"rules\":\"{}\",\"decks\":[{},{}],\"winner\":{winner},\"turns\":{},{}\"samples\":[[{}],[{}]]}}",
+        "{{\"g\":{g},\"rules\":\"{}\",\"decks\":[{},{}],\"winner\":{winner},\"turns\":{},{}\"samples\":[[{}],[{}]]{}}}",
         rules_fingerprint(),
         serde_json::to_string(&names[0]).expect("名前"),
         serde_json::to_string(&names[1]).expect("名前"),
         r.state.turn,
         iv.map(|x| format!("\"iv\":{x},")).unwrap_or_default(),
         r.samples[0],
-        r.samples[1]
+        r.samples[1],
+        r.pol
+            .as_ref()
+            .map(|p| format!(",\"pol\":[[{}],[{}]]", p[0], p[1]))
+            .unwrap_or_default()
     )
 }
 
@@ -1109,10 +1145,11 @@ fn selfplay(args: &[(String, String)]) -> Result<(), String> {
         "1" => true,
         x => return Err(format!("--check は 0 か 1: {x}")),
     };
-    m.policy = match arg(args, "policy").unwrap_or("0") {
-        "0" => false,
-        "1" => true,
-        x => return Err(format!("--policy は 0 か 1: {x}")),
+    (m.policy, m.policy_all) = match arg(args, "policy").unwrap_or("0") {
+        "0" => (false, false),
+        "1" => (true, false),
+        "2" => (true, true),
+        x => return Err(format!("--policy は 0・1・2 のどれか: {x}")),
     };
     m.belief = match arg(args, "belief").unwrap_or("0") {
         "0" => false,
@@ -1606,6 +1643,65 @@ mod tests {
         for (k, h) in s.players[0].hand.iter().enumerate() {
             let (t, src, _) = encode_action_pointer(&s, 0, &Action::Play(h.iid)).expect("指し先");
             assert_eq!((t, src as usize), (1, 2 + k));
+        }
+    }
+
+    #[test]
+    fn choice_actions_have_pointers() {
+        // 選択待ちの Choose は選んだカードのトークン（1 枚目が元、2 枚目が先）、Mode は番号ごとの種類。マリガンは採点しない
+        let decks = compare_decks();
+        let mut s = create_game([&decks[0].cards, &decks[1].cards], 1);
+        s.players[0].hand.make_mut().clear();
+        s.players[0].board.make_mut().clear();
+        s.players[1].board.make_mut().clear();
+        let garden = card_named("繚乱の庭");
+        let mine = s.new_board_card(garden, None);
+        let theirs = s.new_board_card(garden, None);
+        let held = s.new_hand_card(card_named("サイレントスナイパー・ワルツ"), None);
+        let (mine_iid, theirs_iid, held_iid) = (mine.iid, theirs.iid, held.iid);
+        s.players[0].board.make_mut().push(mine);
+        s.players[1].board.make_mut().push(theirs);
+        s.players[0].hand.make_mut().push(held);
+        // トークンは Global（0）・自分の場（1）・相手の場（2）・手札（3）
+        let ptr = |a: Action| encode_action_pointer(&s, 0, &a);
+        assert_eq!(ptr(Action::Choose(vec![theirs_iid])), Some((8, 2, 0)));
+        assert_eq!(
+            ptr(Action::Choose(vec![held_iid, mine_iid])),
+            Some((8, 3, 1))
+        );
+        assert_eq!(ptr(Action::Choose(Vec::new())), Some((8, 0, 0)));
+        assert_eq!(ptr(Action::Mode(1)), Some((10, 0, 0)));
+        assert_eq!(ptr(Action::Mode(9)), Some((12, 0, 0)));
+        let mulligan = Action::Mulligan {
+            player: 0,
+            swap: Vec::new(),
+        };
+        assert_eq!(ptr(mulligan), None);
+    }
+
+    #[test]
+    fn policy_all_writes_mid_turn_moves_without_changing_samples() {
+        // --policy 2: "samples" は --policy 1 と同じで、ターンの途中の手が "pol" に入る。どの局面にも合法手が 2 つ以上と選んだ手がある
+        let decks = compare_decks();
+        let play = |all: bool| -> serde_json::Value {
+            let mut m = imagined_model(0);
+            m.policy = true;
+            m.policy_all = all;
+            let r = play_one(3, &decks, None, &m, 0.1, 0.0, IvZone::Hand, 0.0, None);
+            serde_json::from_str(&r.line).expect("JSON")
+        };
+        let (one, all) = (play(false), play(true));
+        assert_eq!(one["samples"], all["samples"]);
+        assert!(one.get("pol").is_none());
+        for seq in all["pol"].as_array().expect("pol") {
+            let seq = seq.as_array().expect("局面の列");
+            assert!(seq.len() > 5);
+            for x in seq {
+                assert_eq!(x["ph"], 1);
+                let acts = x["p"]["a"].as_array().expect("合法手");
+                let c = x["p"]["c"].as_u64().expect("選んだ手") as usize;
+                assert!(acts.len() > 1 && c < acts.len(), "{x}");
+            }
         }
     }
 

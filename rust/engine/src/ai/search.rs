@@ -159,6 +159,9 @@ pub struct SearchOptions {
     pub policy_prior: Option<Arc<EntityNet>>,
     /// policy_prior があるときの Policy 確率の混合比（0.0 = Value prior のみ、0.5 = 半々）
     pub policy_prior_mix: f64,
+    /// 読まずに、policy_prior の Policy のロジットが最大の手を打つ（探索なしの方策の強さを測る用。既定は false）。
+    /// マリガンは今までどおりで、lethal が true ならリーサル探索を先に行う。think の表示には出ない
+    pub policy_only: bool,
     /// 相手のターンを読むビームの評価に足す項（opponentSearch.extraEval のとき。None なら extra_eval と同じ）。
     /// リノセウス用 AI は、エルフ用の打点の項を除いた学習した補正だけを渡す
     pub opp_extra_eval: Option<ExtraEval>,
@@ -233,6 +236,7 @@ impl Default for SearchOptions {
             leaf_extra_eval: None,
             policy_prior: None,
             policy_prior_mix: 0.5,
+            policy_only: false,
             opp_extra_eval: None,
             weights: None,
             // 相手のターンを読むビームの幅は 4 から 16 に（6400 試合で 51.9%、物差しは 78.0% → 79.8%。
@@ -1793,6 +1797,34 @@ impl SearchAgent {
         find_lethal(real, p, rng, &lo, search).filter(|l| legal.contains(l))
     }
 
+    /// 読まずに、Policy のロジットが最大の手を選ぶ（policy_only。同じ値なら合法手の並びで先の手）。
+    /// Policy が採点できない局面（相手のターン中の選択、選択待ちを学んでいないモデルでの選択）は貪欲法で選ぶ
+    fn policy_action(
+        &self,
+        real: &GameState,
+        legal: &[Action],
+        p: PlayerIndex,
+        rng: &mut Rng,
+    ) -> Action {
+        let net = self
+            .opts
+            .policy_prior
+            .as_ref()
+            .expect("policy_only には Policy 付きのモデルが要る");
+        if real.active == p && legal.iter().all(|a| net.can_score(real, p, a)) {
+            if let Some(logits) = net.score_actions(real, p, ValuePhase::After, legal) {
+                let mut best = 0;
+                for (i, &l) in logits.iter().enumerate() {
+                    if l > logits[best] {
+                        best = i;
+                    }
+                }
+                return legal[best].clone();
+            }
+        }
+        choose_greedy(real, legal, rng, false, &self.default_w, false)
+    }
+
     /// choose_action と同じ乱数の使い方で手を選び、比べた手と点数の内訳を返す（前に選んだ並びは使わず、考え直す）。
     /// lethal が Some なら、リーサルを先に調べたものとして扱う（デッキ専用の AI が自分で調べたとき）
     pub fn think_with(
@@ -2112,6 +2144,10 @@ impl Agent for SearchAgent {
             self.plans[p] = None;
             self.reads[p].clear();
             return l;
+        }
+
+        if opts.policy_only {
+            return self.policy_action(real, legal, p, rng);
         }
 
         // 前に選んだ並びの途中で、局面が予想どおりなら続ける

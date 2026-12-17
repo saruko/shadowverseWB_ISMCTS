@@ -139,7 +139,8 @@ class EntityParityTest(unittest.TestCase):
 
         out = os.path.join(cls.tmp.name, "parity.jsonl")
         subprocess.run(
-            [exe, "td", "selfplay", "--model", model_path, "--games", "4", "--policy", "1",
+            # --policy 2: ターンの途中の手（選択待ちの指し先も）の Policy のロジットも比べる
+            [exe, "td", "selfplay", "--model", model_path, "--games", "4", "--policy", "2",
              "--etCheck", etbin, "--out", out],
             check=True,
             cwd=ROOT,
@@ -157,6 +158,11 @@ class EntityParityTest(unittest.TestCase):
         self.assertIsNotNone(self.d.check_idx, '記録に "ze" が無い（--etCheck が効いていない）')
         self.assertGreater(len(self.d.check_idx), 50)
         self.assertGreater(int(np.isfinite(self.d.check_p[:, 0]).sum()), 10, 'Policy の "zp" のある局面が少ない')
+        mid_turn = self.d.phase[self.d.check_idx] == ET.PHASE_POLICY_ONLY
+        self.assertGreater(
+            int((mid_turn & np.isfinite(self.d.check_p[:, 0])).sum()), 50, 'ターンの途中の手（"pol"）が少ない'
+        )
+        self.assertEqual(float(self.d.weight[mid_turn].max()), 0.0, "ターンの途中の手は勝敗を学ばない")
         self.assertTrue(self.d.sum_mask[self.d.check_idx].any(), "学習側に山札・墓地のサマリーが無い（モデルのゾーン）")
 
     def test_value_matches(self) -> None:

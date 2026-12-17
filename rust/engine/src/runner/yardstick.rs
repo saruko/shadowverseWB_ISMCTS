@@ -107,6 +107,7 @@ pub fn reference_options() -> SearchOptions {
         leaf_extra_eval: None,
         policy_prior: None,
         policy_prior_mix: 0.5,
+        policy_only: false,
         opp_extra_eval: None,
         weights: Some(Arc::new(reference_weights())),
         opponent_search: None,
@@ -190,6 +191,7 @@ pub fn strong_reference_options() -> SearchOptions {
         leaf_extra_eval: None,
         policy_prior: None,
         policy_prior_mix: 0.5,
+        policy_only: false,
         opp_extra_eval: None,
         weights: Some(Arc::new(reference_weights())),
         opponent_search: Some(OpponentSearch {
